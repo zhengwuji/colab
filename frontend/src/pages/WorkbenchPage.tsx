@@ -1,0 +1,538 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { ExternalLink, FileText, Folder, Link2, Plus, Power, RefreshCw, Repeat, Save, Send, Terminal, Trash2, Unlink } from 'lucide-react';
+import { apiFetch } from '../api';
+import type { RuntimeItem } from '../types';
+
+interface WorkbenchFile {
+  id: number;
+  runtime_id: string;
+  path: string;
+  size_bytes: number;
+  content: string;
+  is_dir: number;
+}
+
+interface WorkbenchPageProps {
+  initialRuntimeId?: string;
+  onRefreshGlobal: () => void;
+  onToast: (msg: string, tone?: 'ok' | 'err') => void;
+}
+
+export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, onRefreshGlobal, onToast }) => {
+  const [runtimes, setRuntimes] = useState<RuntimeItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string>(initialRuntimeId || '');
+  const [files, setFiles] = useState<WorkbenchFile[]>([]);
+  const [activeFilePath, setActiveFilePath] = useState<string>('');
+  const [fileContent, setFileContent] = useState<string>('');
+  const [newFileName, setNewFileName] = useState<string>('');
+
+  const [cmdInput, setCmdInput] = useState('');
+  const [termLines, setTermLines] = useState<Array<{ cmd: string; out: string }>>([]);
+  const [idleMin, setIdleMin] = useState<number>(0);
+  const [localPort, setLocalPort] = useState<number>(8188);
+  const [remotePort, setRemotePort] = useState<number>(8188);
+  const [syncingCloud, setSyncingCloud] = useState(false);
+  const [forwardBusy, setForwardBusy] = useState(false);
+
+  const loadRuntimes = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ runtimes: RuntimeItem[] }>('/api/runtimes');
+      setRuntimes(res.runtimes);
+      if (res.runtimes.length > 0) {
+        const target = res.runtimes.find((r) => r.id === (selectedId || initialRuntimeId)) || res.runtimes[0];
+        setSelectedId(target.id);
+        setIdleMin(target.auto_shutdown_idle_min);
+      } else {
+        setSelectedId('');
+      }
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  }, [initialRuntimeId, onToast, selectedId]);
+
+  useEffect(() => {
+    loadRuntimes();
+  }, [loadRuntimes]);
+
+  const loadFiles = useCallback(async (rtId: string) => {
+    if (!rtId) return;
+    try {
+      const res = await apiFetch<{ files: WorkbenchFile[] }>(`/api/runtimes/${rtId}/files`);
+      setFiles(res.files);
+      const firstFile = res.files.find((f) => !f.is_dir);
+      if (firstFile) {
+        setActiveFilePath(firstFile.path);
+        setFileContent(firstFile.content);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedId) {
+      loadFiles(selectedId);
+      setTermLines([]);
+    }
+  }, [selectedId, loadFiles]);
+
+  const currentRt = runtimes.find((r) => r.id === selectedId) || null;
+
+  const runCommand = async (cmdOverride?: string) => {
+    if (!selectedId) return;
+    const cmd = (cmdOverride ?? cmdInput).trim();
+    if (!cmd) return;
+    try {
+      const res = await apiFetch<{ command: string; output: string }>(`/api/runtimes/${selectedId}/terminal`, {
+        method: 'POST',
+        body: JSON.stringify({ command: cmd }),
+      });
+      setTermLines((prev) => [...prev, { cmd: res.command, out: res.output }]);
+      if (!cmdOverride) setCmdInput('');
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleSaveFile = async () => {
+    if (!selectedId || !activeFilePath) return;
+    try {
+      await apiFetch(`/api/runtimes/${selectedId}/files`, {
+        method: 'POST',
+        body: JSON.stringify({ path: activeFilePath, content: fileContent, is_dir: false }),
+      });
+      onToast(`已保存文件 ${activeFilePath}`);
+      await loadFiles(selectedId);
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleCreateFile = async () => {
+    if (!selectedId || !newFileName.trim()) return;
+    try {
+      const path = newFileName.startsWith('/') ? newFileName.trim() : `/workspace/${newFileName.trim()}`;
+      await apiFetch(`/api/runtimes/${selectedId}/files`, {
+        method: 'POST',
+        body: JSON.stringify({ path, content: '# 新建脚本\n', is_dir: false }),
+      });
+      setNewFileName('');
+      onToast(`已创建文件 ${path}`);
+      await loadFiles(selectedId);
+      setActiveFilePath(path);
+      setFileContent('# 新建脚本\n');
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleDeleteFile = async (path: string) => {
+    if (!selectedId) return;
+    try {
+      await apiFetch(`/api/runtimes/${selectedId}/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+      onToast(`已删除 ${path}`);
+      await loadFiles(selectedId);
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleUpdateIdle = async () => {
+    if (!selectedId) return;
+    try {
+      await apiFetch(`/api/runtimes/${selectedId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ auto_shutdown_idle_min: idleMin }),
+      });
+      onToast(`已更新闲置自动关机阈值为 ${idleMin} 分钟（0=禁用）`);
+      await loadRuntimes();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleRelay = async () => {
+    if (!selectedId) return;
+    try {
+      const res = await apiFetch<{ new_runtime_id: string; new_account_alias: string; new_region: string }>(
+        `/api/runtimes/${selectedId}/relay`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      onToast(`热迁移接力成功！已无缝切至 ${res.new_account_alias} (${res.new_region})`);
+      setSelectedId(res.new_runtime_id);
+      await loadRuntimes();
+      onRefreshGlobal();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleStop = async () => {
+    if (!selectedId || !currentRt) return;
+    if (!window.confirm(`确认释放显卡 ${currentRt.gpu_tier} (${currentRt.account_alias})？`)) return;
+    try {
+      await apiFetch(`/api/runtimes/${selectedId}/stop`, { method: 'POST' });
+      onToast('已释放该显卡实例');
+      setSelectedId('');
+      await loadRuntimes();
+      onRefreshGlobal();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
+  const handleSyncCloud = async () => {
+    setSyncingCloud(true);
+    try {
+      const res = await apiFetch<{ restored_total: number; calibrated_total: number; accounts_checked: number }>('/api/runtimes/sync-cloud', {
+        method: 'POST',
+      });
+      onToast(`已同步云端实例（巡检 ${res.accounts_checked} 个账号）：恢复/刷新 ${res.restored_total} 张，校准费率 ${res.calibrated_total} 项`);
+      await loadRuntimes();
+      onRefreshGlobal();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
+
+  const handleStartForward = async () => {
+    if (!selectedId) return;
+    setForwardBusy(true);
+    try {
+      const res = await apiFetch<{ local_url: string; local_port: number }>(`/api/runtimes/${selectedId}/forward`, {
+        method: 'POST',
+        body: JSON.stringify({ local_port: localPort, remote_port: remotePort }),
+      });
+      onToast(`纯本地端口直通已开启：${res.local_url}`);
+      await loadRuntimes();
+      onRefreshGlobal();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    } finally {
+      setForwardBusy(false);
+    }
+  };
+
+  const handleStopForward = async () => {
+    if (!selectedId) return;
+    setForwardBusy(true);
+    try {
+      await apiFetch(`/api/runtimes/${selectedId}/forward`, { method: 'DELETE' });
+      onToast('已停止纯本地端口直通');
+      await loadRuntimes();
+      onRefreshGlobal();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    } finally {
+      setForwardBusy(false);
+    }
+  };
+
+  if (runtimes.length === 0) {
+    return (
+      <div className="card p-10 text-center space-y-3">
+        <div className="text-base font-semibold">当前没有运行中的远端显卡实例</div>
+        <div className="text-xs text-[var(--text-muted)]">前往「多区域抢卡」锁定一张 GPU，或点击下方按钮同步你在 Google Colab 云端已存在的在线实例。</div>
+        <div>
+          <button
+            type="button"
+            disabled={syncingCloud}
+            onClick={handleSyncCloud}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
+            {syncingCloud ? '正在同步云端实例...' : '同步云端 Colab 实例'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Runtime Selector & Quick Controls */}
+      <div className="card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {runtimes.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              onClick={() => {
+                setSelectedId(r.id);
+                setIdleMin(r.auto_shutdown_idle_min);
+              }}
+              className={`px-3 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
+                r.id === selectedId
+                  ? 'border-blue-500 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)]'
+              }`}
+            >
+              {r.gpu_tier} ({r.account_alias} · {r.region_code}) · 显存 {r.vram_pct}%
+            </button>
+          ))}
+        </div>
+
+        {currentRt && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="inline-flex items-center gap-1.5 bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] rounded-xl px-2.5 py-1">
+              <span className="text-[var(--text-secondary)]">闲置自动关机(0=永久保活):</span>
+              <input
+                type="number"
+                min={0}
+                max={720}
+                value={idleMin}
+                onChange={(e) => setIdleMin(Number(e.target.value))}
+                className="w-14 px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-center"
+              />
+              <button type="button" onClick={handleUpdateIdle} className="text-blue-600 font-semibold cursor-pointer">
+                应用
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={syncingCloud}
+              onClick={handleSyncCloud}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-semibold hover:bg-emerald-500/20 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingCloud ? 'animate-spin' : ''}`} /> 同步云端
+            </button>
+            <button
+              type="button"
+              onClick={handleRelay}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 text-white font-semibold hover:bg-indigo-700 cursor-pointer"
+            >
+              <Repeat className="w-3.5 h-3.5" /> 无感热迁移续命
+            </button>
+            <button
+              type="button"
+              onClick={handleStop}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-600 text-white font-semibold hover:bg-rose-700 cursor-pointer"
+            >
+              <Power className="w-3.5 h-3.5" /> 释放停机
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Pure-Local 127.0.0.1 Port Forwarding Strip */}
+      {currentRt && (
+        <div className="card p-4 flex flex-wrap items-center justify-between gap-3 text-xs border-teal-500/30">
+          <div className="flex items-center gap-2">
+            <Link2 className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+            <div>
+              <div className="font-semibold">纯本地端口直通 (127.0.0.1 → 云端 WebUI，零公网暴露)</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                将远端 ComfyUI (8188) / Stable Diffusion (7860) 等端口映射至本机 127.0.0.1，浏览器直接免公网隧道访问
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1">
+              <span className="text-[var(--text-secondary)]">本地端口</span>
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                value={localPort}
+                onChange={(e) => setLocalPort(Number(e.target.value) || 8188)}
+                className="w-20 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] font-mono text-center"
+              />
+            </label>
+            <span className="text-[var(--text-muted)]">→ 远端</span>
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              value={remotePort}
+              onChange={(e) => setRemotePort(Number(e.target.value) || 8188)}
+              className="w-20 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] font-mono text-center"
+            />
+            {currentRt.local_forward_port ? (
+              <>
+                <a
+                  href={`http://127.0.0.1:${currentRt.local_forward_port}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold no-underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> 打开 127.0.0.1:{currentRt.local_forward_port}
+                </a>
+                <button
+                  type="button"
+                  disabled={forwardBusy}
+                  onClick={handleStopForward}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <Unlink className="w-3.5 h-3.5" /> 停止转发
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={forwardBusy}
+                onClick={handleStartForward}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Link2 className="w-3.5 h-3.5" /> 开启本地直通
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Main Split: Web Terminal + File Explorer */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* Web Terminal */}
+        <div className="xl:col-span-7 rounded-2xl overflow-hidden border border-slate-700/60 bg-[#0f172a] text-slate-100 flex flex-col">
+          <div className="px-4 py-3 bg-[#1e293b]/80 border-b border-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold flex-wrap">
+              <Terminal className="w-4 h-4 text-emerald-400" />
+              <span>Web SSH 终端 · {currentRt ? `${currentRt.account_alias}@${currentRt.gpu_tier}` : ''}</span>
+              {currentRt && (
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                    currentRt.has_real_proxy ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  {currentRt.has_real_proxy ? '真实 Colab 内核直连' : '本地演练终端'}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              {['nvidia-smi', 'ps', 'ls', 'df', 'free'].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => runCommand(c)}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 font-mono text-sky-300 cursor-pointer"
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="p-4 h-[380px] overflow-y-auto font-mono text-xs space-y-3 term-scroll">
+            <div className="text-slate-400">
+              已连接至 {currentRt?.endpoint_url}（保活心跳 #{currentRt?.keepalive_count} · 已运行 {currentRt?.uptime_hours}h / 24h）
+              <br />
+              点击上方快捷按钮或输入命令（输入 help 查看内置命令）
+            </div>
+            {termLines.map((item, idx) => (
+              <div key={idx} className="space-y-1">
+                <div className="text-emerald-400">
+                  root@{currentRt?.account_alias}:/workspace# {item.cmd}
+                </div>
+                <pre className="whitespace-pre-wrap text-slate-200 m-0 leading-relaxed">{item.out}</pre>
+              </div>
+            ))}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runCommand();
+            }}
+            className="p-3 bg-slate-900 border-t border-slate-800 flex items-center gap-2"
+          >
+            <span className="font-mono text-xs text-emerald-400 shrink-0">$</span>
+            <input
+              value={cmdInput}
+              onChange={(e) => setCmdInput(e.target.value)}
+              placeholder="输入命令，例如 nvidia-smi 或 cat /workspace/launch.sh ..."
+              className="flex-1 bg-transparent text-xs font-mono text-slate-100 outline-none"
+            />
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Send className="w-3 h-3" /> 执行
+            </button>
+          </form>
+        </div>
+
+        {/* File Explorer & Editor */}
+        <div className="xl:col-span-5 card p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-semibold">远端文件管理器 (/workspace)</div>
+            <div className="flex items-center gap-1.5">
+              <input
+                value={newFileName}
+                onChange={(e) => setNewFileName(e.target.value)}
+                placeholder="新文件名.sh"
+                className="w-28 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs"
+              />
+              <button
+                type="button"
+                onClick={handleCreateFile}
+                className="p-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                title="新建文件"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1 max-h-[150px] overflow-y-auto border border-[var(--border-subtle)] rounded-xl p-1.5 bg-[var(--bg-surface-2)]">
+            {files.map((f) => (
+              <div
+                key={f.path}
+                onClick={() => {
+                  if (!f.is_dir) {
+                    setActiveFilePath(f.path);
+                    setFileContent(f.content);
+                  }
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between cursor-pointer ${
+                  activeFilePath === f.path ? 'bg-blue-600 text-white font-semibold' : 'hover:bg-[var(--bg-surface)]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 truncate">
+                  {f.is_dir ? <Folder className="w-3.5 h-3.5 text-amber-500" /> : <FileText className="w-3.5 h-3.5" />}
+                  {f.path}
+                </span>
+                {!f.is_dir && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDeleteFile(f.path);
+                    }}
+                    title={`删除文件 ${f.path}`}
+                    aria-label={`删除文件 ${f.path}`}
+                    className="opacity-75 hover:opacity-100 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="flex-1 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-mono text-[var(--text-secondary)]">{activeFilePath || '未选择文件'}</span>
+              <button
+                type="button"
+                disabled={!activeFilePath}
+                onClick={handleSaveFile}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 cursor-pointer disabled:opacity-40"
+              >
+                <Save className="w-3 h-3" /> 保存文件
+              </button>
+            </div>
+            <textarea
+              rows={9}
+              value={fileContent}
+              onChange={(e) => setFileContent(e.target.value)}
+              className="w-full flex-1 p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] font-mono text-xs outline-none focus:border-blue-500"
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

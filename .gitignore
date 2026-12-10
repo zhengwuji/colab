@@ -1,0 +1,45 @@
+# Runtime user data, encrypted SQLite DB, AES master keys, imported notebooks, backups & downloads
+data/
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.key
+.master.key
+*.pem
+*.log
+*.pid
+*.bak
+
+# Environment & secrets
+.env
+.env.*
+*.secret
+mihomo_runtime.yaml
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# Frontend dependencies & build caches
+frontend/node_modules/
+frontend/tsconfig.tsbuildinfo
+frontend/.vite/
+
+# Local scratch & OS files
+scratch/
+Logs/
+Backups/
+.DS_Store
+Thumbs.db
+desktop.ini
