@@ -79,7 +79,9 @@ def build_ai_prompt_snippet(
         f"   - 推送到 Drive 并在 Colab 打开：python \"{cli}\" nb push <notebook_id> --account A1\n"
         f"   - 实时流式运行单元（默认永久保活不释放）：python \"{cli}\" nb run <notebook_id> --mode colab_kernel --account A1 --gpu T4\n"
         f"   - 仅查看在线显卡状态（禁止擅自停机）：python \"{cli}\" runtime list\n"
-        f"2. MCP Server（如已配置）：{sys.executable} \"{mcp_py}\"（暴露 14 个 colab_* 高阶工具）。\n"
+        f"   - 打包下载容器产出至本机 data/downloads：python \"{cli}\" runtime pack-outputs <runtime_id>\n"
+        f"   - 查看 90 天算力批次临期余额：python \"{cli}\" accounts batches --account A1\n"
+        f"2. MCP Server（如已配置）：{sys.executable} \"{mcp_py}\"（暴露 18 个 colab_* 高阶工具）。\n"
         f"3. 实时自发现文档：若本地服务未启动可先运行 python \"{launcher_py}\" start --no-browser，随后访问 http://127.0.0.1:8765/llms.txt 获取完整接口说明。\n\n"
         f"【最高操作铁律（必须严格遵守）】\n"
         f"- 抢到算力卡后默认一直持续保活，绝不自动释放实例！除非我明确手动指令「停止/释放某张卡」，严禁调用 runtime stop、严禁传 auto_stop_runtime=True 或 --auto-stop、严禁开启自动关机/自动清理。\n"
@@ -202,12 +204,15 @@ def get_ai_manifest() -> dict[str, Any]:
         "cli_examples": [
             f'python "{cli_path}" status',
             f'python "{cli_path}" accounts sync',
+            f'python "{cli_path}" accounts batches --account A1',
             f'python "{cli_path}" nb list',
             f'python "{cli_path}" nb import "<本机.ipynb路径>"',
             f'python "{cli_path}" nb set-param <notebook_id> PORT=8188',
             f'python "{cli_path}" nb push <notebook_id> --account A1',
             f'python "{cli_path}" nb run <notebook_id> --mode colab_kernel --account A1 --gpu T4',
             f'python "{cli_path}" runtime list',
+            f'python "{cli_path}" runtime pack-outputs <runtime_id>',
+            f'python "{cli_path}" presets',
         ],
         "live_context": {
             "accounts": accounts,
@@ -251,8 +256,8 @@ def get_llms_txt() -> str:
         f"启动命令：`{sys.executable} \"{root / 'backend' / 'mcp_server.py'}\"`\n"
         f"核心工具：`colab_status`, `colab_list_accounts`, `colab_sync_accounts`, `colab_list_notebooks`, "
         f"`colab_import_notebook`, `colab_get_notebook_detail`, `colab_update_notebook_params`, "
-        f"`colab_push_notebook_to_drive`, `colab_run_notebook`, `colab_race_gpu`, `colab_manage_proxies`, "
-        f"`colab_manage_runtimes`, `colab_models_and_gateway`, `colab_ledger`。\n\n"
+        f"`colab_push_notebook_to_drive`, `colab_run_notebook`, `colab_race_gpu`, `colab_race_presets`, `colab_cu_batches`, "
+        f"`colab_manage_proxies`, `colab_manage_runtimes`, `colab_workbench`, `colab_drive`, `colab_models_and_gateway`, `colab_ledger`。\n\n"
         f"### 方式 B：统一 JSON CLI（零配置）\n"
         + "\n".join(f"- `{cmd}`" for cmd in m["cli_examples"])
         + "\n\n## 3. 算力卡保活与安全铁律\n"

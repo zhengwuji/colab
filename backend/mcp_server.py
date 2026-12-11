@@ -19,7 +19,9 @@ if str(_ROOT) not in sys.path:
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
+from backend.cu_batches import add_cu_batch, list_account_batches  # noqa: E402
 from backend.database import db_cursor, init_db, rows_to_dicts  # noqa: E402
+from backend.drive_manager import download_drive_file_to_local, list_account_drive_files  # noqa: E402
 from backend.model_gateway import (  # noqa: E402
     deploy_recipe_to_runtime,
     estimate_vram,
@@ -45,6 +47,15 @@ from backend.race_engine import race_engine  # noqa: E402
 from backend.routes.accounts import list_accounts, sync_account_cu  # noqa: E402
 from backend.routes.ledger import get_ledger  # noqa: E402
 from backend.routes.overview import get_overview  # noqa: E402
+from backend.routes.race import RacerPresetCreate, create_preset, delete_preset, list_presets  # noqa: E402
+from backend.routes.runtimes import (  # noqa: E402
+    BUILTIN_OPS_TEMPLATES,
+    OutputsZipRequest,
+    TerminalCommand,
+    bundle_runtime_outputs_zip,
+    exec_terminal,
+    list_runtime_outputs,
+)
 from backend.runtime_monitor import (  # noqa: E402
     list_enriched_runtimes,
     relay_runtime_zero_downtime,
@@ -189,8 +200,12 @@ async def colab_race_gpu(
     regions: list[str] | None = None,
     max_rounds: int = 10,
     sticky_geo: bool = True,
+    min_vram_gb: float = 0.0,
+    high_ram: bool = True,
+    target_win_count: int = 1,
+    post_win_notebook_id: str = "",
 ) -> str:
-    """控制多区域并发抢卡引擎。action 支持 'status' | 'start' | 'stop'。"""
+    """控制多区域并发抢卡引擎（支持 min_vram_gb 防降配拦截、高内存 High-RAM、多卡抢占与胜出自动运行剧本）。action 支持 'status' | 'start' | 'stop'。"""
     if action == "start":
         res = await race_engine.start_race(
             {
@@ -198,6 +213,10 @@ async def colab_race_gpu(
                 "regions": regions or ["SE", "US", "JP", "DE"],
                 "max_rounds": max_rounds,
                 "sticky_geo": sticky_geo,
+                "min_vram_gb": min_vram_gb,
+                "high_ram": high_ram,
+                "target_win_count": target_win_count,
+                "post_win_notebook_id": post_win_notebook_id,
             }
         )
         return _dump(res)
@@ -206,6 +225,59 @@ async def colab_race_gpu(
     with db_cursor() as cur:
         tasks = rows_to_dicts(cur.execute("SELECT * FROM race_tasks ORDER BY started_at DESC LIMIT 5").fetchall())
     return _dump({"running": race_engine.is_running(), "active_task_id": race_engine.active_task_id, "recent_tasks": tasks})
+
+
+@mcp.tool()
+def colab_race_presets(
+    action: str = "list",
+    name: str = "",
+    preset_id: str = "",
+    gpu_priorities: list[str] | None = None,
+    min_vram_gb: float = 0.0,
+    regions: list[str] | None = None,
+    high_ram: bool = True,
+    target_win_count: int = 1,
+    post_win_notebook_id: str = "",
+) -> str:
+    """管理抢卡策略预设方案库。action 支持 'list' | 'save' | 'delete'。"""
+    if action == "save":
+        req = RacerPresetCreate(
+            name=name,
+            gpu_priorities=gpu_priorities or ["G4-Blackwell-96GB", "A100-40GB"],
+            min_vram_gb=min_vram_gb,
+            regions=regions or ["SE", "US", "JP", "DE"],
+            high_ram=high_ram,
+            target_win_count=target_win_count,
+            post_win_notebook_id=post_win_notebook_id,
+        )
+        return _dump(create_preset(req))
+    if action == "delete":
+        return _dump(delete_preset(preset_id))
+    return _dump(list_presets())
+
+
+@mcp.tool()
+def colab_cu_batches(
+    action: str = "list",
+    account: str = "A1",
+    granted_cu: float = 100.0,
+    expires_days: int = 90,
+    note: str = "",
+    sync_account_balance: bool = False,
+) -> str:
+    """管理账号 90 天滚动计算单元批次与 14 天临期预警。action 支持 'list' | 'add'。"""
+    aid = _resolve_account_id(account)
+    if action == "add":
+        return _dump(
+            add_cu_batch(
+                account_id=aid,
+                granted_cu=granted_cu,
+                expires_days=expires_days,
+                note=note,
+                sync_account_balance=sync_account_balance,
+            )
+        )
+    return _dump(list_account_batches(aid))
 
 
 @mcp.tool()
@@ -274,6 +346,42 @@ async def colab_models_and_gateway(
 def colab_ledger(account_alias: str = "") -> str:
     """查询 UTC 算力账本审计、真实法币成本与对比商用 API 的省钱统计。"""
     return _dump(get_ledger(account_alias=account_alias))
+
+
+@mcp.tool()
+async def colab_workbench(
+    action: str = "templates",
+    runtime_id: str = "",
+    command: str = "",
+    language: str = "bash",
+    output_dir: str = "/content/ComfyUI/output",
+) -> str:
+    """远端工作台高阶工具：执行持久目录(cd)终端命令、获取内置排障模板、扫描容器产出画廊或打包 ZIP 下载至本机 data/downloads/。
+    action 支持 'templates' | 'exec' | 'outputs' | 'pack_outputs'。"""
+    if action == "templates":
+        return _dump({"templates": BUILTIN_OPS_TEMPLATES})
+    if action == "exec":
+        return _dump(await exec_terminal(runtime_id, TerminalCommand(command=command, language=language)))
+    if action == "outputs":
+        return _dump(await list_runtime_outputs(runtime_id, output_dir=output_dir))
+    if action == "pack_outputs":
+        return _dump(await bundle_runtime_outputs_zip(runtime_id, OutputsZipRequest(output_dir=output_dir)))
+    raise ValueError(f"不支持的 workbench action: {action}")
+
+
+@mcp.tool()
+async def colab_drive(
+    action: str = "list",
+    account: str = "A1",
+    query: str = "",
+    file_id: str = "",
+    filename: str = "",
+) -> str:
+    """管理指定 Google 账号的 Google Drive 产出文件与本机 data/downloads/ 缓存。action 支持 'list' | 'download'。"""
+    aid = _resolve_account_id(account)
+    if action == "download":
+        return _dump(await asyncio.to_thread(download_drive_file_to_local, aid, file_id, filename))
+    return _dump(await asyncio.to_thread(list_account_drive_files, aid, query))
 
 
 if __name__ == "__main__":

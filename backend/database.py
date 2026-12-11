@@ -407,6 +407,8 @@ def _ensure_base_defaults(cur: sqlite3.Cursor) -> None:
         "auto_health_check_enabled": "true",
         "scale_to_zero_enabled": "false",
         "scale_to_zero_idle_min": "0",
+        "auto_relay_enabled": "false",
+        "auto_relay_threshold_min": "30",
         "account_selection_policy": "most_balance",
         "webhook_provider": "feishu",
         "webhook_url": "",
@@ -568,6 +570,8 @@ def _seed_initial_data(cur: sqlite3.Cursor) -> None:
         "auto_health_check_enabled": "true",
         "scale_to_zero_enabled": "false",
         "scale_to_zero_idle_min": "0",
+        "auto_relay_enabled": "false",
+        "auto_relay_threshold_min": "30",
         "account_selection_policy": "most_balance",  # most_balance | balanced | expiring_first | exclude_primary
         "webhook_provider": "feishu",
         "webhook_url": "",

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, Cpu, FileCode2, Globe, Play, Plus, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react';
+import { Activity, Cpu, Download, FileCode2, Globe, Play, Plus, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { Modal } from '../components/Modal';
 import type { ProxyNode, RegionSummary } from '../types';
@@ -133,7 +133,7 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({ onRefreshGlobal, onToa
     }
   };
 
-  const handleKernelAction = async (action: 'start' | 'stop') => {
+  const handleKernelAction = async (action: 'start' | 'stop' | 'download') => {
     setKernelBusy(true);
     try {
       const res = await apiFetch<{
@@ -147,7 +147,7 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({ onRefreshGlobal, onToa
         config_path: string;
       }>(`/api/proxies/kernel/${action}`, { method: 'POST' });
       setKernelStatus(res);
-      onToast(res.message || (action === 'start' ? 'mihomo 代理内核已启动' : 'mihomo 代理内核已停止'), res.ok ? 'ok' : 'err');
+      onToast(res.message || (action === 'start' ? 'mihomo 代理内核已启动' : action === 'download' ? 'mihomo 内核下载完成' : 'mihomo 代理内核已停止'), res.ok ? 'ok' : 'err');
     } catch (err) {
       onToast((err as Error).message, 'err');
     } finally {
@@ -227,6 +227,16 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({ onRefreshGlobal, onToa
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              {!kernelStatus.binary_found && (
+                <button
+                  type="button"
+                  disabled={kernelBusy}
+                  onClick={() => handleKernelAction('download')}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 font-semibold hover:bg-indigo-500/20 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" /> 一键安装 mihomo.exe
+                </button>
+              )}
               {kernelStatus.running ? (
                 <button
                   type="button"

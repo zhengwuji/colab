@@ -303,7 +303,7 @@ async def scan_orphan_runtimes(auto_clean: bool = False) -> dict[str, Any]:
     }
 
 
-async def relay_runtime_zero_downtime(runtime_id: str, target_account_id: str | None = None) -> dict[str, Any]:
+async def relay_runtime_zero_downtime(runtime_id: str, target_account_id: str | None = None, stop_old: bool = True) -> dict[str, Any]:
     with db_cursor() as cur:
         old_rt = cur.execute("SELECT * FROM runtimes WHERE id = ? AND status = 'running'", (runtime_id,)).fetchone()
         if not old_rt:
@@ -378,7 +378,8 @@ async def relay_runtime_zero_downtime(runtime_id: str, target_account_id: str | 
         )
         migrated_models = cur.rowcount
 
-    await stop_runtime_and_cleanup(runtime_id, reason=f"热迁移接力完成，流量已无缝切至 {target_acc_d['alias']} ({new_rt_id})")
+    if stop_old:
+        await stop_runtime_and_cleanup(runtime_id, reason=f"热迁移接力完成，流量已无缝切至 {target_acc_d['alias']} ({new_rt_id})")
     return {
         "relayed": True,
         "old_runtime_id": runtime_id,
@@ -386,6 +387,7 @@ async def relay_runtime_zero_downtime(runtime_id: str, target_account_id: str | 
         "new_account_alias": target_acc_d["alias"],
         "new_region": f"{reg_code} {reg_name}",
         "migrated_models": migrated_models,
+        "old_kept_alive": not stop_old,
     }
 
 
@@ -449,6 +451,30 @@ async def background_monitor_loop() -> None:
             # Every 6 ticks (~2 minutes), sync live cloud assignments & calibrate hourly CU rates
             if tick % 6 == 0 and get_setting("driver_mode", "real_cli") == "real_cli":
                 await sync_cloud_runtimes_and_calibrate()
+
+            # Optional Auto-Relay Pre-Cap Watchdog: preheats a standby GPU BEFORE 12h/24h cap without ever stopping the original GPU!
+            if get_setting("auto_relay_enabled", "false") == "true":
+                threshold_min = max(5, int(get_setting("auto_relay_threshold_min", "30") or 30))
+                enriched = list_enriched_runtimes(include_stopped=False)
+                for ert in enriched:
+                    min_left_min = min(float(ert.get("effective_ttl_hours", 999)) * 60.0, float(ert.get("session_remaining_hours", 999)) * 60.0)
+                    if min_left_min <= threshold_min and not ert.get("relay_target_id"):
+                        with db_cursor() as cur:
+                            already_preheated = cur.execute(
+                                "SELECT COUNT(*) FROM runtimes WHERE relay_target_id = ? AND status = 'running'",
+                                (ert["id"],),
+                            ).fetchone()[0]
+                        if already_preheated == 0:
+                            try:
+                                relay_res = await relay_runtime_zero_downtime(ert["id"], stop_old=False)
+                                from .notifier import send_windows_desktop_notification
+
+                                await send_windows_desktop_notification(
+                                    f"⏱️ 自动接力预热完成（{ert['gpu_tier']}）",
+                                    f"原卡 {ert['account_alias']} 临近会话/余额上限，已提前为你预热接班卡 {relay_res['new_account_alias']}（原卡继续保活不释放）！",
+                                )
+                            except Exception:
+                                pass
         except asyncio.CancelledError:
             break
         except Exception:

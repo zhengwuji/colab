@@ -69,6 +69,7 @@ interface NotebookDetail extends NotebookSummary {
 interface CellLiveState {
   status: 'idle' | 'queued' | 'running' | 'completed' | 'error' | 'stopped';
   output: string;
+  images?: string[];
   elapsed_sec: number;
   error?: string;
 }
@@ -249,12 +250,23 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
           });
         } else if (msg.kind === 'cell_output') {
           setCellLive((prev) => {
-            const cur = prev[msg.cell_index] || { status: 'running', output: '', elapsed_sec: 0 };
+            const cur = prev[msg.cell_index] || { status: 'running', output: '', images: [], elapsed_sec: 0 };
             return {
               ...prev,
               [msg.cell_index]: {
                 ...cur,
-                output: cur.output + (msg.text || ''),
+                output: msg.full_output !== null && msg.full_output !== undefined ? msg.full_output : cur.output + (msg.text || ''),
+              },
+            };
+          });
+        } else if (msg.kind === 'cell_image') {
+          setCellLive((prev) => {
+            const cur = prev[msg.cell_index] || { status: 'running', output: '', images: [], elapsed_sec: 0 };
+            return {
+              ...prev,
+              [msg.cell_index]: {
+                ...cur,
+                images: msg.images || cur.images || [],
               },
             };
           });
@@ -865,8 +877,8 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
                             </div>
                           )}
 
-                          {/* Per-Cell Real-Time Streaming Output Box */}
-                          {live && (live.output || live.status === 'running' || live.status === 'error') && (
+                          {/* Per-Cell Real-Time Streaming Output Box (Text + Inline Rich Images) */}
+                          {live && (live.output || (live.images && live.images.length > 0) || live.status === 'running' || live.status === 'error') && (
                             <div className="rounded-xl overflow-hidden border border-slate-700/70 bg-[#0b1220] text-slate-100">
                               <div className="px-3 py-1.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
                                 <span className="inline-flex items-center gap-1.5 font-mono">
@@ -878,6 +890,15 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
                               <pre className="m-0 p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap max-h-[240px] overflow-y-auto term-scroll text-slate-200">
                                 {live.output || (live.status === 'running' ? '正在等待内核输出...' : '')}
                               </pre>
+                              {live.images && live.images.length > 0 && (
+                                <div className="px-3 pb-3 pt-1 border-t border-slate-800/80 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                  {live.images.map((src, iidx) => (
+                                    <a key={iidx} href={src} target="_blank" rel="noreferrer" className="block rounded-lg overflow-hidden border border-slate-700 bg-black/40">
+                                      <img src={src} alt={`Cell ${cell.index} 输出图 ${iidx + 1}`} className="w-full h-32 object-contain" />
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
 

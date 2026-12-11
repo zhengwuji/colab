@@ -513,6 +513,43 @@ def _extract_jupyter_chunk(msg: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def _extract_jupyter_images(msg: dict[str, Any]) -> list[str]:
+    """Extract inline data URIs (image/png, image/jpeg) from Jupyter rich display_data messages."""
+    otype = str(msg.get("output_type") or msg.get("type") or "")
+    if otype not in ("execute_result", "display_data"):
+        return []
+    data = msg.get("data") or {}
+    out: list[str] = []
+    for mime in ("image/png", "image/jpeg"):
+        raw = data.get(mime)
+        if raw:
+            b64 = ("".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)).strip()
+            if b64 and len(b64) <= 2_500_000:
+                out.append(f"data:{mime};base64,{b64}")
+    return out
+
+
+def _merge_carriage_returns(existing: str, chunk: str) -> str:
+    """Collapse tqdm/pip/hf_transfer \\r progress updates so single-line progress bars overwrite cleanly."""
+    if "\r" not in chunk:
+        return existing + chunk
+    buf = existing
+    # Process segments while handling \r\n as normal newline
+    normalized = chunk.replace("\r\n", "\n")
+    for part in normalized.split("\r"):
+        if part == "":
+            # Leading or trailing \r: rewind current incomplete line
+            last_nl = buf.rfind("\n")
+            buf = buf[: last_nl + 1] if last_nl != -1 else ""
+        else:
+            last_nl = buf.rfind("\n")
+            if existing.endswith("\r") or (buf and not buf.endswith("\n") and normalized.startswith(part) is False):
+                buf = (buf[: last_nl + 1] if last_nl != -1 else "") + part
+            else:
+                buf += part
+    return buf
+
+
 class NotebookRunner:
     """Real-time cell-by-cell streaming runner supporting Google Colab remote kernel, local Python, and dry-run."""
 
@@ -564,9 +601,9 @@ class NotebookRunner:
         if not text:
             return
         nb_cells = self._cell_states.setdefault(notebook_id, {})
-        st = nb_cells.setdefault(cell_index, {"status": "running", "output": "", "elapsed_sec": 0.0, "lines": 0})
-        # Cap stored per-cell output at 64KB to keep browser snappy
-        combined = st["output"] + text
+        st = nb_cells.setdefault(cell_index, {"status": "running", "output": "", "images": [], "elapsed_sec": 0.0, "lines": 0})
+        # Collapse \r progress bars cleanly and cap stored per-cell output at 64KB
+        combined = _merge_carriage_returns(st["output"], text)
         if len(combined) > 65536:
             combined = "...（早期输出已截断）\n" + combined[-60000:]
         st["output"] = combined
@@ -579,6 +616,27 @@ class NotebookRunner:
                 "cell_index": cell_index,
                 "stream": stream,
                 "text": text,
+                "full_output": combined if "\r" in text else None,
+                "ts": local_hm(),
+            }
+        )
+
+    def _append_cell_images(self, notebook_id: str, run_id: str, cell_index: int, images: list[str]) -> None:
+        if not images:
+            return
+        nb_cells = self._cell_states.setdefault(notebook_id, {})
+        st = nb_cells.setdefault(cell_index, {"status": "running", "output": "", "images": [], "elapsed_sec": 0.0, "lines": 0})
+        imgs = st.setdefault("images", [])
+        for img_uri in images:
+            if len(imgs) < 12:
+                imgs.append(img_uri)
+        self._emit(
+            {
+                "kind": "cell_image",
+                "notebook_id": notebook_id,
+                "run_id": run_id,
+                "cell_index": cell_index,
+                "images": imgs,
                 "ts": local_hm(),
             }
         )
@@ -855,6 +913,9 @@ class NotebookRunner:
                         if chunk:
                             kind, txt = chunk
                             loop.call_soon_threadsafe(self._append_cell_output, nb_id, run_id, _cidx, kind, txt)
+                        imgs = _extract_jupyter_images(raw_msg)
+                        if imgs:
+                            loop.call_soon_threadsafe(self._append_cell_images, nb_id, run_id, _cidx, imgs)
 
                     try:
                         outputs = await asyncio.to_thread(

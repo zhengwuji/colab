@@ -314,6 +314,7 @@ def test_full_platform_workflow(tmp_path: Path):
         # 12. Colab-Fleet Adopted Features: CU Batches, Presets, VRAM Check, Error Separation, Workbench cd/templates, Proxy HTML Guard
         from backend.colab_driver import _is_proxy_transport_error, check_allocation_rejection, format_probe_error_cn
         from backend.cu_batches import deduct_cu_fifo
+        from backend.notebook_manager import _extract_jupyter_images, _merge_carriage_returns
 
         assert _is_proxy_transport_error(Exception("503 Service Unavailable"), "HTTP 503 Service Unavailable", has_proxy=True) is False
         assert _is_proxy_transport_error(Exception("ProxyError: Cannot connect to proxy"), "Unable to connect to proxy 127.0.0.1", has_proxy=True) is True
@@ -321,6 +322,12 @@ def test_full_platform_workflow(tmp_path: Path):
         assert "A100-40GB" in check_allocation_rejection(["A100-80GB"], 0.0, "A100-40GB", 40.0)
         assert "低于下限" in check_allocation_rejection(["L4-24GB"], 40.0, "L4-24GB", 24.0)
         assert check_allocation_rejection(["A100-80GB", "L4-24GB"], 24.0, "L4-24GB", 24.0) == ""
+
+        # Rich outputs: \r progress overwrite & image/png extraction
+        merged_cr = _merge_carriage_returns("Downloading\n10%", "\r50%\r100%\nDone")
+        assert "10%" not in merged_cr and "100%" in merged_cr and "Done" in merged_cr
+        imgs = _extract_jupyter_images({"output_type": "display_data", "data": {"image/png": "iVBORw0KGgo="}})
+        assert len(imgs) == 1 and imgs[0].startswith("data:image/png;base64,")
 
         # CU Batches (90-day + 14-day expiring warning + FIFO deduction)
         acc_id = client.get("/api/accounts").json()["accounts"][0]["id"]
@@ -346,9 +353,9 @@ def test_full_platform_workflow(tmp_path: Path):
         pid = p_create.json()["preset"]["id"]
         assert client.delete(f"/api/race/presets/{pid}").json()["deleted"] is True
 
-        # Workbench persistent cd + 6 ops templates + file read + path traversal rejection
+        # Workbench persistent cd + 8 ops templates + file read + path traversal rejection + outputs ZIP
         tpls = client.get("/api/runtimes/ops-templates").json()["templates"]
-        assert len(tpls) == 6
+        assert len(tpls) == 8
         cd_res = client.post(f"/api/runtimes/{fwd_rt_id}/terminal", json={"command": "cd /workspace/sub", "language": "bash"}).json()
         assert cd_res["cwd"] == "/workspace/sub"
         pwd_res = client.post(f"/api/runtimes/{fwd_rt_id}/terminal", json={"command": "pwd", "language": "bash"}).json()
@@ -358,6 +365,26 @@ def test_full_platform_workflow(tmp_path: Path):
         assert fread.status_code == 200 and fread.json()["content"] == "ok-data"
         escape_try = client.post(f"/api/runtimes/{fwd_rt_id}/files/read", json={"path": "../../etc/passwd"})
         assert escape_try.status_code == 400
+        outs = client.get(f"/api/runtimes/{fwd_rt_id}/outputs")
+        assert outs.status_code == 200 and len(outs.json()["items"]) >= 1
+        zres = client.post(f"/api/runtimes/{fwd_rt_id}/outputs/zip", json={"output_dir": "/workspace", "paths": []})
+        assert zres.status_code == 200 and zres.json()["packed"] is True
+        dl_zip = client.get(zres.json()["download_url"])
+        assert dl_zip.status_code == 200 and dl_zip.content[:2] == b"PK"
+
+        # WebSocket port forwarding handshake check + MCP aligned tool count >= 18
+        fwd_ws = client.post(f"/api/runtimes/{fwd_rt_id}/forward", json={"local_port": 18189, "remote_port": 8188})
+        assert fwd_ws.status_code == 200 and fwd_ws.json()["websocket_ready"] is True
+        import socket as _sock
+        with _sock.create_connection(("127.0.0.1", 18189), timeout=3) as ws_conn:
+            ws_conn.sendall(
+                b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:18189\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            ws_resp = ws_conn.recv(1024).decode("latin-1", errors="ignore")
+            assert "101 Switching Protocols" in ws_resp and "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in ws_resp
+        client.delete(f"/api/runtimes/{fwd_rt_id}/forward")
+        assert len(_mcp._tool_manager.list_tools()) >= 18
 
         # Proxy HTML firewall detection + Sing-box/hy2 parser diagnostics
         html_sub = client.post("/api/proxies/subscriptions", json={"name": "CF网页测试", "content": "<!DOCTYPE html><html>Just a moment...</html>"})

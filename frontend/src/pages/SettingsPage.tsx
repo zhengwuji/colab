@@ -258,6 +258,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onRefreshGlobal, onT
             />
             <span>启用闲置自动关机（默认关闭：抢到算力卡后持续保活，除非你手动停止）</span>
           </label>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.auto_relay_enabled === 'true'}
+                onChange={(e) => setVal('auto_relay_enabled', e.target.checked ? 'true' : 'false')}
+                className="accent-indigo-600"
+              />
+              <span>启用 12h/24h 上限前自动预热接班卡（仅预热并桌面通知，绝不自动停止原有卡）</span>
+            </label>
+            <label className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
+              <span>提前阈值:</span>
+              <input
+                type="number"
+                min={5}
+                max={180}
+                value={settings.auto_relay_threshold_min || '30'}
+                onChange={(e) => setVal('auto_relay_threshold_min', e.target.value)}
+                className="w-16 px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-center"
+              />
+              <span>分钟</span>
+            </label>
+          </div>
           <div className="p-3 rounded-xl border border-blue-500/30 bg-blue-500/8 text-blue-700 dark:text-blue-300 font-medium">
             持续保活保护已启用：抢到算力卡后后台将自动持续发送保活心跳，不会自动释放或因常规操作导致算力卡丢失，仅在你手动点击「停机/释放」时停止。
           </div>

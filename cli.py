@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from backend.cu_batches import add_cu_batch, list_account_batches
 from backend.database import db_cursor, init_db, rows_to_dicts
+from backend.drive_manager import download_drive_file_to_local, list_account_drive_files
 from backend.model_gateway import estimate_vram
 from backend.notebook_manager import (
     load_notebook_detail,
@@ -22,6 +24,14 @@ from backend.proxy_manager import get_region_summary, preflight_check_nodes
 from backend.routes.accounts import list_accounts, sync_account_cu
 from backend.routes.ledger import get_ledger
 from backend.routes.overview import get_overview
+from backend.routes.race import list_presets
+from backend.routes.runtimes import (
+    OutputsZipRequest,
+    TerminalCommand,
+    bundle_runtime_outputs_zip,
+    exec_terminal,
+    list_runtime_outputs,
+)
 from backend.runtime_monitor import list_enriched_runtimes, scan_orphan_runtimes, stop_runtime_and_cleanup
 
 
@@ -61,6 +71,18 @@ async def _run(args: argparse.Namespace) -> int:
                 return _out(await sync_account_cu(aid))
             res = [await sync_account_cu(a["id"]) for a in accs]
             return _out({"synced": len(res), "results": res})
+        if args.sub == "batches":
+            return _out(list_account_batches(_resolve_acc(args.account)))
+        if args.sub == "add-batch":
+            return _out(
+                add_cu_batch(
+                    account_id=_resolve_acc(args.account),
+                    granted_cu=args.cu,
+                    expires_days=args.days,
+                    note=args.note,
+                    sync_account_balance=args.sync_bal,
+                )
+            )
 
     if cmd == "nb":
         if args.sub == "list":
@@ -123,6 +145,21 @@ async def _run(args: argparse.Namespace) -> int:
             return _out(await stop_runtime_and_cleanup(args.runtime_id, reason="CLI 释放"))
         if args.sub == "scan-orphans":
             return _out(await scan_orphan_runtimes(auto_clean=args.auto_clean))
+        if args.sub == "exec":
+            return _out(await exec_terminal(args.runtime_id, TerminalCommand(command=args.command_text, language=args.lang)))
+        if args.sub == "outputs":
+            return _out(await list_runtime_outputs(args.runtime_id, output_dir=args.dir))
+        if args.sub == "pack-outputs":
+            return _out(await bundle_runtime_outputs_zip(args.runtime_id, OutputsZipRequest(output_dir=args.dir)))
+
+    if cmd == "presets":
+        return _out(list_presets())
+
+    if cmd == "drive":
+        aid = _resolve_acc(args.account)
+        if args.sub == "download":
+            return _out(download_drive_file_to_local(aid, args.file_id, args.filename))
+        return _out(list_account_drive_files(aid, query=args.query))
 
     if cmd == "vram-calc":
         return _out(estimate_vram(args.params_b, args.quant, args.ctx))
@@ -144,6 +181,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_acc.add_parser("list", help="列出全部账号")
     p_sync = sp_acc.add_parser("sync", help="同步真实 Google Colab CU 余额")
     p_sync.add_argument("--account", default="", help="指定账号别名/邮箱/ID，留空同步全部")
+    p_bat = sp_acc.add_parser("batches", help="查看账号 90 天 CU 批次与临期预警")
+    p_bat.add_argument("--account", default="A1")
+    p_addb = sp_acc.add_parser("add-batch", help="登记一笔 90 天计算单元批次")
+    p_addb.add_argument("--account", default="A1")
+    p_addb.add_argument("--cu", type=float, required=True)
+    p_addb.add_argument("--days", type=int, default=90)
+    p_addb.add_argument("--note", default="90天算力批次")
+    p_addb.add_argument("--sync-bal", action="store_true")
 
     p_nb = sp.add_parser("nb", help="管理 .ipynb 剧本：导入、改参、上传 Drive、实时执行")
     sp_nb = p_nb.add_subparsers(dest="sub", required=True)
@@ -178,6 +223,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt_stop.add_argument("runtime_id")
     p_rt_scan = sp_rt.add_parser("scan-orphans", help="扫描游离计费实例")
     p_rt_scan.add_argument("--auto-clean", action="store_true")
+    p_rt_exec = sp_rt.add_parser("exec", help="在指定在线实例上执行命令（保持 cd 目录）")
+    p_rt_exec.add_argument("runtime_id")
+    p_rt_exec.add_argument("command_text")
+    p_rt_exec.add_argument("--lang", default="bash", choices=["bash", "python"])
+    p_rt_out = sp_rt.add_parser("outputs", help="查看容器生成产出目录（如 /content/ComfyUI/output）")
+    p_rt_out.add_argument("runtime_id")
+    p_rt_out.add_argument("--dir", default="/content/ComfyUI/output")
+    p_rt_zip = sp_rt.add_parser("pack-outputs", help="将容器产出打包 ZIP 下载至 data/downloads/")
+    p_rt_zip.add_argument("runtime_id")
+    p_rt_zip.add_argument("--dir", default="/content/ComfyUI/output")
+
+    sp.add_parser("presets", help="查看抢卡策略预设列表")
+
+    p_drv = sp.add_parser("drive", help="浏览/下载 Google Drive 产出")
+    sp_drv = p_drv.add_subparsers(dest="sub", required=True)
+    p_drv_l = sp_drv.add_parser("list", help="列出 Google Drive 文件与本地 downloads")
+    p_drv_l.add_argument("--account", default="A1")
+    p_drv_l.add_argument("--query", default="")
+    p_drv_d = sp_drv.add_parser("download", help="下载指定 Google Drive 文件至本地 data/downloads/")
+    p_drv_d.add_argument("file_id")
+    p_drv_d.add_argument("--account", default="A1")
+    p_drv_d.add_argument("--filename", default="")
 
     p_vram = sp.add_parser("vram-calc", help="显存适配计算器")
     p_vram.add_argument("--params-b", type=float, default=32.0)

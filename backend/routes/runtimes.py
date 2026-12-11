@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import posixpath
 import shlex
+import zipfile
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..colab_driver import exec_on_real_colab_runtime_sync, exec_python_on_real_colab_runtime_sync
+from ..config import DOWNLOADS_DIR
 from ..database import db_cursor, rows_to_dicts, utc_now_iso
 from ..port_forwarder import port_forwarder
 from ..runtime_monitor import (
@@ -110,6 +116,28 @@ BUILTIN_OPS_TEMPLATES: list[dict[str, Any]] = [
         "language": "bash",
         "description": "检查 torch、diffusers、transformers、vllm、xformers 等关键库版本。",
         "code": "python3 -m pip list 2>/dev/null | grep -iE '^(torch|vllm|transformers|diffusers|accelerate|xformers|flash-attn|bitsandbytes)' || echo '未检测到相关推理包'",
+    },
+    {
+        "id": "hf-accel-setup",
+        "title": "开启 HF-Transfer 极速下载",
+        "category": "network",
+        "language": "bash",
+        "description": "安装 hf_transfer 并发下载器并开启高速环境变量（加速模型权重拉取）。",
+        "code": (
+            "pip install -q hf_transfer && export HF_HUB_ENABLE_HF_TRANSFER=1\n"
+            "python3 -c \"import hf_transfer; print('hf_transfer 已就绪，并发下载已激活')\""
+        ),
+    },
+    {
+        "id": "comfy-drive-symlink",
+        "title": "检查 ComfyUI 产出与云盘软链",
+        "category": "model",
+        "language": "bash",
+        "description": "检查 /content/ComfyUI/output 与 Google Drive 挂载状态，列出最新产出。",
+        "code": (
+            "ls -lht /content/ComfyUI/output 2>/dev/null | head -n 15 || echo '未检测到 /content/ComfyUI/output'\n"
+            "ls -ld /content/drive/MyDrive 2>/dev/null || echo '未挂载 Google Drive'"
+        ),
     },
 ]
 
@@ -517,3 +545,165 @@ async def delete_file(runtime_id: str, path: str = Query(...)) -> dict[str, Any]
     with db_cursor() as cur:
         cur.execute("DELETE FROM workbench_files WHERE runtime_id = ? AND (path = ? OR path = ?)", (runtime_id, path, norm_path))
     return {"deleted": True, "path": norm_path}
+
+
+class OutputsZipRequest(BaseModel):
+    output_dir: str = ""
+    paths: list[str] = Field(default_factory=list)
+
+
+@router.get("/{runtime_id}/outputs")
+async def list_runtime_outputs(runtime_id: str, output_dir: str = "") -> dict[str, Any]:
+    """Scan generated images/videos inside the remote Colab container (or return preview assets in sim mode)."""
+    with db_cursor() as cur:
+        rt = cur.execute("SELECT * FROM runtimes WHERE id = ?", (runtime_id,)).fetchone()
+        if not rt:
+            raise HTTPException(status_code=404, detail="显卡实例不存在")
+        rt_d = dict(rt)
+
+    is_real = _is_real_runtime(rt_d)
+    base_root = "/content" if is_real else "/workspace"
+    raw_dir = (output_dir or "").strip()
+    if not raw_dir or (not is_real and raw_dir == "/content/ComfyUI/output"):
+        raw_dir = f"{base_root}/ComfyUI/output" if is_real else base_root
+    norm_dir = _normalize_workspace_path(raw_dir, base_root)
+
+    if _is_real_runtime(rt_d):
+        py_scan = (
+            "import base64, json, os\n"
+            f"target = os.path.realpath({norm_dir!r})\n"
+            "exts = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.mp4'}\n"
+            "items = []\n"
+            "if os.path.isdir(target):\n"
+            "    entries = []\n"
+            "    for root, _, files in os.walk(target):\n"
+            "        for fn in files:\n"
+            "            if os.path.splitext(fn)[1].lower() in exts:\n"
+            "                fp = os.path.join(root, fn)\n"
+            "                try: entries.append((os.path.getmtime(fp), fp, fn, os.path.getsize(fp)))\n"
+            "                except OSError: pass\n"
+            "    entries.sort(reverse=True)\n"
+            "    for mtime, fp, fn, sz in entries[:24]:\n"
+            "        ext = os.path.splitext(fn)[1].lower()\n"
+            "        thumb = ''\n"
+            "        if ext in {'.png', '.jpg', '.jpeg', '.webp', '.gif'} and sz <= 1_500_000:\n"
+            "            try:\n"
+            "                with open(fp, 'rb') as fh: raw = fh.read()\n"
+            "                mime = 'image/jpeg' if ext in {'.jpg', '.jpeg'} else f'image/{ext.lstrip(\".\")}'\n"
+            "                thumb = f'data:{mime};base64,' + base64.b64encode(raw).decode('ascii')\n"
+            "            except Exception: pass\n"
+            "        items.append({'name': fn, 'path': fp, 'size_bytes': sz, 'ext': ext, 'preview_data_uri': thumb})\n"
+            "print(json.dumps({'dir': target, 'exists': os.path.isdir(target), 'items': items}, ensure_ascii=False))\n"
+        )
+        try:
+            raw = await asyncio.to_thread(exec_python_on_real_colab_runtime_sync, rt_d, py_scan, 25.0)
+            if raw and "{" in raw:
+                parsed = json.loads(raw.strip().splitlines()[-1])
+                return {"runtime_id": runtime_id, "output_dir": parsed["dir"], "remote_mode": True, "items": parsed["items"]}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"扫描远端产出目录失败：{exc}") from exc
+
+    # Simulated/offline runtime preview: list any image/output files saved under workbench_files
+    with db_cursor() as cur:
+        wf = rows_to_dicts(
+            cur.execute(
+                "SELECT path, size_bytes, content, updated_at FROM workbench_files WHERE runtime_id = ? AND is_dir = 0 ORDER BY updated_at DESC",
+                (runtime_id,),
+            ).fetchall()
+        )
+    items = [
+        {
+            "name": posixpath.basename(f["path"]),
+            "path": f["path"],
+            "size_bytes": f["size_bytes"],
+            "ext": posixpath.splitext(f["path"])[1].lower() or ".txt",
+            "preview_data_uri": "",
+        }
+        for f in wf
+    ]
+    return {"runtime_id": runtime_id, "output_dir": norm_dir, "remote_mode": False, "items": items}
+
+
+@router.post("/{runtime_id}/outputs/zip")
+async def bundle_runtime_outputs_zip(runtime_id: str, req: OutputsZipRequest) -> dict[str, Any]:
+    """Package generated container outputs into a local ZIP archive inside data/downloads/ without requiring Google Drive."""
+    with db_cursor() as cur:
+        rt = cur.execute("SELECT * FROM runtimes WHERE id = ?", (runtime_id,)).fetchone()
+        if not rt:
+            raise HTTPException(status_code=404, detail="显卡实例不存在")
+        rt_d = dict(rt)
+
+    is_real = _is_real_runtime(rt_d)
+    base_root = "/content" if is_real else "/workspace"
+    raw_dir = (req.output_dir or "").strip()
+    if not raw_dir or (not is_real and raw_dir == "/content/ComfyUI/output"):
+        raw_dir = f"{base_root}/ComfyUI/output" if is_real else base_root
+    norm_dir = _normalize_workspace_path(raw_dir, base_root)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    zip_name = f"outputs_{runtime_id[:16]}_{ts}.zip"
+    zip_path = (DOWNLOADS_DIR / zip_name).resolve()
+
+    if _is_real_runtime(rt_d):
+        py_pack = (
+            "import base64, io, os, zipfile\n"
+            f"root = os.path.realpath({base_root!r})\n"
+            f"target_dir = os.path.realpath({norm_dir!r})\n"
+            f"selected = {req.paths!r}\n"
+            "buf = io.BytesIO()\n"
+            "count = 0\n"
+            "with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
+            "    if selected:\n"
+            "        for rp in selected[:30]:\n"
+            "            ap = os.path.realpath(rp)\n"
+            "            if (ap == root or ap.startswith(root + os.sep)) and os.path.isfile(ap):\n"
+            "                zf.write(ap, os.path.basename(ap)); count += 1\n"
+            "    elif os.path.isdir(target_dir):\n"
+            "        files = []\n"
+            "        for r, _, fns in os.walk(target_dir):\n"
+            "            for fn in fns:\n"
+            "                fp = os.path.join(r, fn)\n"
+            "                try: files.append((os.path.getmtime(fp), fp, os.path.relpath(fp, target_dir)))\n"
+            "                except OSError: pass\n"
+            "        files.sort(reverse=True)\n"
+            "        total_b = 0\n"
+            "        for _, fp, rel in files[:30]:\n"
+            "            sz = os.path.getsize(fp)\n"
+            "            if total_b + sz > 45 * 1024 * 1024: continue\n"
+            "            zf.write(fp, rel); total_b += sz; count += 1\n"
+            "print(str(count) + '|' + base64.b64encode(buf.getvalue()).decode('ascii'))\n"
+        )
+        raw = await asyncio.to_thread(exec_python_on_real_colab_runtime_sync, rt_d, py_pack, 60.0)
+        if not raw or "|" not in raw:
+            raise HTTPException(status_code=502, detail="从远端 Colab 容器打包产出失败")
+        cnt_str, b64_zip = raw.strip().splitlines()[-1].split("|", 1)
+        zip_bytes = base64.b64decode(b64_zip)
+        zip_path.write_bytes(zip_bytes)
+        file_count = int(cnt_str)
+    else:
+        with db_cursor() as cur:
+            wf = rows_to_dicts(
+                cur.execute("SELECT path, content FROM workbench_files WHERE runtime_id = ? AND is_dir = 0", (runtime_id,)).fetchall()
+            )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for item in wf:
+                zf.writestr(item["path"].lstrip("/"), item["content"])
+        zip_path.write_bytes(buf.getvalue())
+        file_count = len(wf)
+
+    return {
+        "packed": True,
+        "filename": zip_name,
+        "file_count": file_count,
+        "size_bytes": zip_path.stat().st_size,
+        "local_path": str(zip_path),
+        "download_url": f"/api/runtimes/downloads/{zip_name}",
+    }
+
+
+@router.get("/downloads/{filename}")
+def download_local_bundle(filename: str):
+    fp = (DOWNLOADS_DIR / Path(filename).name).resolve()
+    if not fp.exists() or fp.parent != DOWNLOADS_DIR.resolve():
+        raise HTTPException(status_code=404, detail="打包文件不存在")
+    return FileResponse(path=fp, filename=fp.name, media_type="application/zip")

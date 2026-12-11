@@ -1,7 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, FileText, Folder, Link2, Plus, Power, RefreshCw, Repeat, Save, Send, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react';
+import { Download, ExternalLink, FileText, Folder, Image as ImageIcon, Link2, Package, Plus, Power, RefreshCw, Repeat, Save, Send, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react';
 import { apiFetch } from '../api';
 import type { OpsTemplateItem, RuntimeItem } from '../types';
+
+interface OutputMediaItem {
+  name: string;
+  path: string;
+  size_bytes: number;
+  ext: string;
+  preview_data_uri?: string;
+}
 
 interface WorkbenchFile {
   id?: number;
@@ -38,6 +46,50 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
   const [remotePort, setRemotePort] = useState<number>(8188);
   const [syncingCloud, setSyncingCloud] = useState(false);
   const [forwardBusy, setForwardBusy] = useState(false);
+  const [outputDir, setOutputDir] = useState('/content/ComfyUI/output');
+  const [outputItems, setOutputItems] = useState<OutputMediaItem[]>([]);
+  const [outputsBusy, setOutputsBusy] = useState(false);
+  const [zipBusy, setZipBusy] = useState(false);
+
+  const loadOutputs = async (dirOverride?: string) => {
+    if (!selectedId) return;
+    setOutputsBusy(true);
+    try {
+      const targetDir = dirOverride ?? outputDir;
+      const res = await apiFetch<{ output_dir: string; items: OutputMediaItem[] }>(
+        `/api/runtimes/${selectedId}/outputs?output_dir=${encodeURIComponent(targetDir)}`
+      );
+      setOutputDir(res.output_dir || targetDir);
+      setOutputItems(res.items || []);
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    } finally {
+      setOutputsBusy(false);
+    }
+  };
+
+  const handleDownloadOutputsZip = async () => {
+    if (!selectedId) return;
+    setZipBusy(true);
+    try {
+      const res = await apiFetch<{ filename: string; file_count: number; download_url: string }>(
+        `/api/runtimes/${selectedId}/outputs/zip`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ output_dir: outputDir, paths: [] }),
+        }
+      );
+      onToast(`已将 ${res.file_count} 个产出打包至 data/downloads/${res.filename}`);
+      const a = document.createElement('a');
+      a.href = res.download_url;
+      a.download = res.filename;
+      a.click();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    } finally {
+      setZipBusy(false);
+    }
+  };
 
   const loadRuntimes = useCallback(async () => {
     try {
@@ -618,6 +670,71 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
           </div>
         </div>
       </div>
+
+      {/* Container Output Gallery & 1-Click ZIP Export (Bypass Google Drive quota) */}
+      {currentRt && (
+        <div className="card p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ImageIcon className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+              <div>
+                <div className="text-sm font-semibold">容器产出画廊 & 一键打包回传本地（免挂载 Google Drive）</div>
+                <div className="text-xs text-[var(--text-muted)]">直接浏览 ComfyUI 生成图/视频并一键打包 ZIP 下载到本机 data/downloads/</div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                value={outputDir}
+                onChange={(e) => setOutputDir(e.target.value)}
+                className="w-56 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] font-mono text-xs"
+                placeholder="/content/ComfyUI/output"
+              />
+              <button
+                type="button"
+                disabled={outputsBusy}
+                onClick={() => loadOutputs()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-2)] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${outputsBusy ? 'animate-spin' : ''}`} /> 扫描产出
+              </button>
+              <button
+                type="button"
+                disabled={zipBusy}
+                onClick={handleDownloadOutputsZip}
+                className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Package className="w-3.5 h-3.5" /> {zipBusy ? '打包下载中...' : '一键打包 ZIP 回传'}
+              </button>
+            </div>
+          </div>
+
+          {outputItems.length === 0 ? (
+            <div className="text-xs text-[var(--text-muted)] py-4 text-center rounded-xl border border-dashed border-[var(--border-subtle)]">
+              点击上方「扫描产出」查看该容器目录最新生成图片/文件，或直接点击「一键打包 ZIP 回传」保存全部成果到本地。
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+              {outputItems.map((item) => (
+                <div key={item.path} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] overflow-hidden p-2 space-y-1.5 text-xs">
+                  {item.preview_data_uri ? (
+                    <a href={item.preview_data_uri} target="_blank" rel="noreferrer" className="block rounded-lg overflow-hidden bg-black/20">
+                      <img src={item.preview_data_uri} alt={item.name} className="w-full h-24 object-cover" />
+                    </a>
+                  ) : (
+                    <div className="w-full h-24 rounded-lg bg-[var(--bg-surface)] flex items-center justify-center text-[var(--text-muted)] font-mono">
+                      <Download className="w-5 h-5 mr-1 opacity-60" /> {item.ext}
+                    </div>
+                  )}
+                  <div className="font-medium truncate" title={item.path}>
+                    {item.name}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-muted)]">{Math.max(1, Math.round(item.size_bytes / 1024))} KB</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

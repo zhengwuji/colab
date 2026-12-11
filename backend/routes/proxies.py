@@ -112,3 +112,8 @@ def start_proxy_kernel() -> dict[str, Any]:
 @router.post("/kernel/stop")
 def stop_proxy_kernel() -> dict[str, Any]:
     return proxy_kernel_manager.stop()
+
+
+@router.post("/kernel/download")
+async def download_proxy_kernel() -> dict[str, Any]:
+    return await __import__("asyncio").to_thread(proxy_kernel_manager.download_official_binary)
