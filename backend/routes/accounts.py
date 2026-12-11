@@ -20,6 +20,7 @@ from ..colab_oauth import (
     start_browser_oauth,
     sync_live_cu_from_token_json,
 )
+from ..cu_batches import add_cu_batch, deduct_cu_fifo, delete_cu_batch, list_account_batches, load_all_batches_summary
 from ..database import db_cursor, get_setting, new_id, rows_to_dicts, set_setting, utc_now_iso
 from ..security import decrypt_secret, encrypt_secret
 
@@ -63,6 +64,14 @@ class AccountUpdate(BaseModel):
 
 class PolicyUpdate(BaseModel):
     policy: str
+
+
+class CuBatchCreateRequest(BaseModel):
+    granted_cu: float = Field(..., gt=0, le=1_000_000)
+    expires_days: int = Field(90, ge=1, le=365)
+    expires_at: str | None = None
+    note: str = ""
+    sync_account_balance: bool = False
 
 
 def _sanitize_account(a: dict[str, Any]) -> dict[str, Any]:
@@ -113,10 +122,21 @@ def list_accounts() -> dict[str, Any]:
     for rt in active_rts:
         rt_by_acc.setdefault(rt["account_id"], []).append(rt)
 
+    batch_summary = load_all_batches_summary()
+    total_expiring_soon_cu = 0.0
+
     sanitized = []
     for r in rows:
         item = _sanitize_account(r)
         item["active_runtimes"] = rt_by_acc.get(r["id"], [])
+        bsum = batch_summary.get(r["id"]) or {}
+        item["batch_count"] = bsum.get("batch_count", 0)
+        item["active_batch_cu"] = bsum.get("active_batch_cu", 0.0)
+        item["expiring_soon_cu"] = bsum.get("expiring_soon_cu", 0.0)
+        item["earliest_expires_at"] = bsum.get("earliest_expires_at") or (r.get("expires_at") or "")
+        item["earliest_days_left"] = bsum.get("earliest_days_left")
+        item["batches"] = bsum.get("batches", [])
+        total_expiring_soon_cu += float(item["expiring_soon_cu"])
         sanitized.append(item)
 
     ranked_ids = [a["id"] for a in rank_accounts_by_policy(rows, policy)]
@@ -125,6 +145,7 @@ def list_accounts() -> dict[str, Any]:
         "selection_policy": policy,
         "recommended_order": ranked_ids,
         "total_cu": round(sum(float(a["cu_balance"]) for a in rows), 1),
+        "expiring_soon_cu": round(total_expiring_soon_cu, 2),
     }
 
 
@@ -378,6 +399,8 @@ async def sync_account_cu(account_id: str) -> dict[str, Any]:
         new_bal = round(max(0.0, old_bal + delta), 1)
 
     delta = round(new_bal - old_bal, 2)
+    if delta < 0:
+        deduct_cu_fifo(account_id, abs(delta))
     with db_cursor() as cur:
         cur.execute(
             "UPDATE accounts SET cu_balance = ?, tier_label = ?, encrypted_token = ?, updated_at = ? WHERE id = ?",
@@ -385,6 +408,40 @@ async def sync_account_cu(account_id: str) -> dict[str, Any]:
         )
         updated = dict(cur.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
     return {"synced": True, "live_synced": live_synced, "delta": delta, "account": _sanitize_account(updated)}
+
+
+@router.get("/{account_id}/cu-batches")
+def api_list_cu_batches(account_id: str) -> dict[str, Any]:
+    with db_cursor() as cur:
+        exists = cur.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="账号不存在")
+    return list_account_batches(account_id)
+
+
+@router.post("/{account_id}/cu-batches")
+def api_add_cu_batch(account_id: str, req: CuBatchCreateRequest) -> dict[str, Any]:
+    try:
+        return add_cu_batch(
+            account_id=account_id,
+            granted_cu=req.granted_cu,
+            expires_days=req.expires_days,
+            expires_at=req.expires_at,
+            note=req.note,
+            sync_account_balance=req.sync_account_balance,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/{account_id}/cu-batches/{batch_id}")
+def api_delete_cu_batch(account_id: str, batch_id: str) -> dict[str, Any]:
+    try:
+        return delete_cu_batch(account_id, batch_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/policy")

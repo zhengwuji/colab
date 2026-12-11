@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, FileText, Folder, Link2, Plus, Power, RefreshCw, Repeat, Save, Send, Terminal, Trash2, Unlink } from 'lucide-react';
+import { ExternalLink, FileText, Folder, Link2, Plus, Power, RefreshCw, Repeat, Save, Send, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { RuntimeItem } from '../types';
+import type { OpsTemplateItem, RuntimeItem } from '../types';
 
 interface WorkbenchFile {
-  id: number;
-  runtime_id: string;
+  id?: number;
+  runtime_id?: string;
   path: string;
   size_bytes: number;
   content: string;
@@ -27,7 +27,12 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
   const [newFileName, setNewFileName] = useState<string>('');
 
   const [cmdInput, setCmdInput] = useState('');
-  const [termLines, setTermLines] = useState<Array<{ cmd: string; out: string }>>([]);
+  const [termLang, setTermLang] = useState<'bash' | 'python'>('bash');
+  const [termCwd, setTermCwd] = useState<string>('/workspace');
+  const [termLines, setTermLines] = useState<Array<{ cmd: string; cwd: string; out: string }>>([]);
+  const [opsTemplates, setOpsTemplates] = useState<OpsTemplateItem[]>([]);
+  const [remoteFileMode, setRemoteFileMode] = useState(false);
+  const [currentDir, setCurrentDir] = useState('/workspace');
   const [idleMin, setIdleMin] = useState<number>(0);
   const [localPort, setLocalPort] = useState<number>(8188);
   const [remotePort, setRemotePort] = useState<number>(8188);
@@ -52,15 +57,21 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
 
   useEffect(() => {
     loadRuntimes();
+    apiFetch<{ templates: OpsTemplateItem[] }>('/api/runtimes/ops-templates')
+      .then((res) => setOpsTemplates(res.templates || []))
+      .catch(() => {});
   }, [loadRuntimes]);
 
-  const loadFiles = useCallback(async (rtId: string) => {
+  const loadFiles = useCallback(async (rtId: string, dirPath = '') => {
     if (!rtId) return;
     try {
-      const res = await apiFetch<{ files: WorkbenchFile[] }>(`/api/runtimes/${rtId}/files`);
+      const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : '';
+      const res = await apiFetch<{ files: WorkbenchFile[]; current_path?: string; remote_mode?: boolean }>(`/api/runtimes/${rtId}/files${qs}`);
       setFiles(res.files);
+      setRemoteFileMode(Boolean(res.remote_mode));
+      setCurrentDir(res.current_path || (res.remote_mode ? '/content' : '/workspace'));
       const firstFile = res.files.find((f) => !f.is_dir);
-      if (firstFile) {
+      if (firstFile && !res.remote_mode) {
         setActiveFilePath(firstFile.path);
         setFileContent(firstFile.content);
       }
@@ -69,25 +80,58 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
     }
   }, []);
 
+  const handleOpenFile = async (f: WorkbenchFile) => {
+    if (f.is_dir) {
+      if (remoteFileMode) {
+        await loadFiles(selectedId, f.path);
+      }
+      return;
+    }
+    setActiveFilePath(f.path);
+    if (!remoteFileMode && f.content) {
+      setFileContent(f.content);
+      return;
+    }
+    try {
+      const res = await apiFetch<{ content: string }>(`/api/runtimes/${selectedId}/files/read`, {
+        method: 'POST',
+        body: JSON.stringify({ path: f.path }),
+      });
+      setFileContent(res.content);
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    }
+  };
+
   useEffect(() => {
     if (selectedId) {
+      const target = runtimes.find((r) => r.id === selectedId);
+      setTermCwd(target?.has_real_proxy ? '/content' : '/workspace');
+      setActiveFilePath('');
+      setFileContent('');
       loadFiles(selectedId);
       setTermLines([]);
     }
-  }, [selectedId, loadFiles]);
+  }, [selectedId, loadFiles, runtimes]);
 
   const currentRt = runtimes.find((r) => r.id === selectedId) || null;
 
-  const runCommand = async (cmdOverride?: string) => {
+  const runCommand = async (cmdOverride?: string, langOverride?: 'bash' | 'python') => {
     if (!selectedId) return;
     const cmd = (cmdOverride ?? cmdInput).trim();
+    const lang = langOverride ?? termLang;
     if (!cmd) return;
     try {
-      const res = await apiFetch<{ command: string; output: string }>(`/api/runtimes/${selectedId}/terminal`, {
+      const res = await apiFetch<{ command: string; output: string; cwd?: string; clear?: boolean }>(`/api/runtimes/${selectedId}/terminal`, {
         method: 'POST',
-        body: JSON.stringify({ command: cmd }),
+        body: JSON.stringify({ command: cmd, language: lang }),
       });
-      setTermLines((prev) => [...prev, { cmd: res.command, out: res.output }]);
+      if (res.cwd) setTermCwd(res.cwd);
+      if (res.clear) {
+        setTermLines([]);
+      } else {
+        setTermLines((prev) => [...prev, { cmd: res.command, cwd: res.cwd || termCwd, out: res.output }]);
+      }
       if (!cmdOverride) setCmdInput('');
     } catch (e) {
       onToast((e as Error).message, 'err');
@@ -97,12 +141,12 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
   const handleSaveFile = async () => {
     if (!selectedId || !activeFilePath) return;
     try {
-      await apiFetch(`/api/runtimes/${selectedId}/files`, {
+      const res = await apiFetch<{ remote_written?: boolean }>(`/api/runtimes/${selectedId}/files`, {
         method: 'POST',
         body: JSON.stringify({ path: activeFilePath, content: fileContent, is_dir: false }),
       });
-      onToast(`已保存文件 ${activeFilePath}`);
-      await loadFiles(selectedId);
+      onToast(res.remote_written ? `已原子写回远端容器：${activeFilePath}` : `已保存文件 ${activeFilePath}`);
+      await loadFiles(selectedId, remoteFileMode ? currentDir : '');
     } catch (e) {
       onToast((e as Error).message, 'err');
     }
@@ -111,14 +155,15 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
   const handleCreateFile = async () => {
     if (!selectedId || !newFileName.trim()) return;
     try {
-      const path = newFileName.startsWith('/') ? newFileName.trim() : `/workspace/${newFileName.trim()}`;
+      const baseDir = currentDir || (remoteFileMode ? '/content' : '/workspace');
+      const path = newFileName.startsWith('/') ? newFileName.trim() : `${baseDir.replace(/\/$/, '')}/${newFileName.trim()}`;
       await apiFetch(`/api/runtimes/${selectedId}/files`, {
         method: 'POST',
         body: JSON.stringify({ path, content: '# 新建脚本\n', is_dir: false }),
       });
       setNewFileName('');
       onToast(`已创建文件 ${path}`);
-      await loadFiles(selectedId);
+      await loadFiles(selectedId, remoteFileMode ? baseDir : '');
       setActiveFilePath(path);
       setFileContent('# 新建脚本\n');
     } catch (e) {
@@ -402,11 +447,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
               )}
             </div>
             <div className="flex flex-wrap gap-1.5 text-[11px]">
-              {['nvidia-smi', 'ps', 'ls', 'df', 'free'].map((c) => (
+              {['nvidia-smi', 'ps', 'ls', 'df', 'free', 'clear'].map((c) => (
                 <button
                   key={c}
                   type="button"
-                  onClick={() => runCommand(c)}
+                  onClick={() => runCommand(c, 'bash')}
                   className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 font-mono text-sky-300 cursor-pointer"
                 >
                   {c}
@@ -415,16 +460,36 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
             </div>
           </div>
 
+          {/* Built-in 1-click Ops Troubleshooting Templates */}
+          {opsTemplates.length > 0 && (
+            <div className="px-4 py-2 bg-[#162033] border-b border-slate-800 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="inline-flex items-center gap-1 text-amber-300 font-semibold mr-1">
+                <Sparkles className="w-3 h-3" /> 一键排障:
+              </span>
+              {opsTemplates.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  title={tpl.description}
+                  onClick={() => runCommand(tpl.code, tpl.language)}
+                  className="px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-blue-600/40 text-slate-200 border border-slate-700/80 cursor-pointer"
+                >
+                  {tpl.title}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="p-4 h-[380px] overflow-y-auto font-mono text-xs space-y-3 term-scroll">
             <div className="text-slate-400">
-              已连接至 {currentRt?.endpoint_url}（保活心跳 #{currentRt?.keepalive_count} · 已运行 {currentRt?.uptime_hours}h / 24h）
+              已连接至 {currentRt?.endpoint_url}（保活心跳 #{currentRt?.keepalive_count} · 目录 <span className="text-emerald-300">{termCwd}</span>）
               <br />
-              点击上方快捷按钮或输入命令（输入 help 查看内置命令）
+              支持 <code className="text-sky-300">cd 目录</code> 会话保持、上方一键排障模板与 Python/Bash 切换
             </div>
             {termLines.map((item, idx) => (
               <div key={idx} className="space-y-1">
                 <div className="text-emerald-400">
-                  root@{currentRt?.account_alias}:/workspace# {item.cmd}
+                  root@{currentRt?.account_alias}:{item.cwd}# {item.cmd}
                 </div>
                 <pre className="whitespace-pre-wrap text-slate-200 m-0 leading-relaxed">{item.out}</pre>
               </div>
@@ -438,11 +503,19 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
             }}
             className="p-3 bg-slate-900 border-t border-slate-800 flex items-center gap-2"
           >
-            <span className="font-mono text-xs text-emerald-400 shrink-0">$</span>
+            <select
+              value={termLang}
+              onChange={(e) => setTermLang(e.target.value as 'bash' | 'python')}
+              className="px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-mono text-sky-300"
+            >
+              <option value="bash">bash</option>
+              <option value="python">python</option>
+            </select>
+            <span className="font-mono text-xs text-emerald-400 shrink-0">{termCwd} $</span>
             <input
               value={cmdInput}
               onChange={(e) => setCmdInput(e.target.value)}
-              placeholder="输入命令，例如 nvidia-smi 或 cat /workspace/launch.sh ..."
+              placeholder={termLang === 'python' ? '输入 Python 代码，如 import torch; print(torch.cuda.is_available())' : '输入 Bash 命令，如 cd /content/ComfyUI 或 nvidia-smi'}
               className="flex-1 bg-transparent text-xs font-mono text-slate-100 outline-none"
             />
             <button
@@ -456,9 +529,26 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
 
         {/* File Explorer & Editor */}
         <div className="xl:col-span-5 card p-4 flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-semibold">远端文件管理器 (/workspace)</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold flex items-center gap-1.5">
+                <span>远端文件管理器</span>
+                <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold ${remoteFileMode ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-slate-500/15 text-[var(--text-secondary)]'}`}>
+                  {remoteFileMode ? '真实容器直连' : '本地演练工作区'}
+                </span>
+              </div>
+              <div className="text-[11px] font-mono text-[var(--text-muted)]">当前目录：{currentDir}</div>
+            </div>
             <div className="flex items-center gap-1.5">
+              {remoteFileMode && currentDir !== '/content' && (
+                <button
+                  type="button"
+                  onClick={() => loadFiles(selectedId, '/content')}
+                  className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] hover:bg-[var(--bg-surface-2)] cursor-pointer"
+                >
+                  根目录
+                </button>
+              )}
               <input
                 value={newFileName}
                 onChange={(e) => setNewFileName(e.target.value)}
@@ -480,12 +570,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
             {files.map((f) => (
               <div
                 key={f.path}
-                onClick={() => {
-                  if (!f.is_dir) {
-                    setActiveFilePath(f.path);
-                    setFileContent(f.content);
-                  }
-                }}
+                onClick={() => handleOpenFile(f)}
                 className={`px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between cursor-pointer ${
                   activeFilePath === f.path ? 'bg-blue-600 text-white font-semibold' : 'hover:bg-[var(--bg-surface)]'
                 }`}

@@ -122,6 +122,8 @@ def get_overview(range_key: str = Query("30d", alias="range", pattern="^(24h|7d|
             "vram_cap_total_gb": vram_cap_total,
             "proxy_count": int(proxy_count),
             "notebook_count": int(notebook_count),
+            "expiring_soon_cu": float(security.get("expiring_soon_cu", 0.0)),
+            "expiring_accounts_count": int(security.get("expiring_accounts_count", 0)),
         },
         "chart": {
             "range": range_key,

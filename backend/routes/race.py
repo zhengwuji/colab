@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..config import GPU_TIERS, REGIONS
-from ..database import db_cursor, local_hm, rows_to_dicts
+from ..database import db_cursor, local_hm, new_id, rows_to_dicts, utc_now_iso
 from ..proxy_manager import get_region_summary
 from ..race_engine import race_engine
 
@@ -25,6 +25,27 @@ class StartRaceRequest(BaseModel):
     poll_interval_sec: int = Field(5, ge=1, le=300)
     max_rounds: int = Field(0, ge=0, le=1000)
     fallback_mode: str = "timeout_downgrade"  # timeout_downgrade | hold_and_upgrade
+    downgrade_after_rounds: int = Field(4, ge=1, le=50)
+    sticky_geo: bool = True
+    jitter_enabled: bool = True
+    concurrency: int = Field(3, ge=1, le=8)
+    use_proxy: bool = True
+    high_ram: bool = True
+    target_win_count: int = Field(1, ge=1, le=5)
+    post_win_notebook_id: str = ""
+    min_vram_gb: float = Field(0.0, ge=0.0, le=256.0)
+
+
+class RacerPresetCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    description: str = ""
+    gpu_priorities: list[str] = Field(default_factory=lambda: ["G4-Blackwell-96GB", "A100-40GB", "L4-24GB"])
+    min_vram_gb: float = Field(0.0, ge=0.0, le=256.0)
+    account_ids: list[str] = Field(default_factory=list)
+    regions: list[str] = Field(default_factory=lambda: ["SE", "US", "JP", "SG", "DE", "NL"])
+    poll_interval_sec: int = Field(5, ge=1, le=300)
+    max_rounds: int = Field(0, ge=0, le=1000)
+    fallback_mode: str = "timeout_downgrade"
     downgrade_after_rounds: int = Field(4, ge=1, le=50)
     sticky_geo: bool = True
     jitter_enabled: bool = True
@@ -96,6 +117,7 @@ def get_race_state() -> dict[str, Any]:
             )
 
         unacked_wins = [t for t in tasks if t["status"] == "won" and int(t.get("alert_acknowledged", 1)) == 0]
+        presets = _load_presets(cur)
 
     heatmap, recommended_regions = _compute_heatmap_and_recommendations()
     return {
@@ -106,12 +128,97 @@ def get_race_state() -> dict[str, Any]:
         "accounts": accounts,
         "notebooks": notebooks,
         "tasks": tasks,
+        "presets": presets,
         "unacknowledged_wins": unacked_wins,
         "latest_task_id": latest_task_id,
         "logs": logs,
         "heatmap": heatmap,
         "recommended_regions": recommended_regions,
     }
+
+
+def _load_presets(cur: Any) -> list[dict[str, Any]]:
+    rows = rows_to_dicts(cur.execute("SELECT * FROM racer_presets ORDER BY updated_at DESC, created_at DESC").fetchall())
+    for p in rows:
+        for col in ("gpu_priorities", "account_ids", "regions"):
+            try:
+                p[col] = json.loads(p[col])
+            except Exception:
+                p[col] = []
+        p["sticky_geo"] = bool(p.get("sticky_geo", 1))
+        p["jitter_enabled"] = bool(p.get("jitter_enabled", 1))
+        p["use_proxy"] = bool(p.get("use_proxy", 1))
+        p["high_ram"] = bool(p.get("high_ram", 1))
+    return rows
+
+
+@router.get("/presets")
+def list_presets() -> dict[str, Any]:
+    with db_cursor() as cur:
+        return {"presets": _load_presets(cur)}
+
+
+@router.post("/presets")
+def create_preset(req: RacerPresetCreate) -> dict[str, Any]:
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="预设名称不能为空")
+    if not req.gpu_priorities:
+        raise HTTPException(status_code=400, detail="请至少选择一个目标显卡档位")
+    now_iso = utc_now_iso()
+    preset_id = new_id("preset")
+    with db_cursor() as cur:
+        total = cur.execute("SELECT COUNT(1) FROM racer_presets").fetchone()[0]
+        if total >= 50:
+            raise HTTPException(status_code=400, detail="预设方案已达 50 套上限，请先清理旧预设")
+        dup = cur.execute("SELECT id FROM racer_presets WHERE LOWER(name) = LOWER(?) LIMIT 1", (name,)).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"预设名称「{name}」已存在")
+        cur.execute(
+            """
+            INSERT INTO racer_presets (
+                id, name, description, gpu_priorities, min_vram_gb, account_ids, regions,
+                poll_interval_sec, max_rounds, fallback_mode, downgrade_after_rounds,
+                sticky_geo, jitter_enabled, concurrency, use_proxy, high_ram,
+                target_win_count, post_win_notebook_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                preset_id,
+                name,
+                req.description.strip(),
+                json.dumps(req.gpu_priorities),
+                float(req.min_vram_gb),
+                json.dumps(req.account_ids),
+                json.dumps(req.regions),
+                req.poll_interval_sec,
+                req.max_rounds,
+                req.fallback_mode,
+                req.downgrade_after_rounds,
+                1 if req.sticky_geo else 0,
+                1 if req.jitter_enabled else 0,
+                req.concurrency,
+                1 if req.use_proxy else 0,
+                1 if req.high_ram else 0,
+                req.target_win_count,
+                req.post_win_notebook_id.strip(),
+                now_iso,
+                now_iso,
+            ),
+        )
+        presets = _load_presets(cur)
+    created = next((p for p in presets if p["id"] == preset_id), None)
+    return {"preset": created, "presets": presets}
+
+
+@router.delete("/presets/{preset_id}")
+def delete_preset(preset_id: str) -> dict[str, Any]:
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM racer_presets WHERE id = ?", (preset_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="预设方案不存在")
+        presets = _load_presets(cur)
+    return {"deleted": True, "preset_id": preset_id, "presets": presets}
 
 
 @router.post("/start")

@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, ExternalLink, KeyRound, Loader2, Plus, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { CheckCircle2, Clock, ExternalLink, KeyRound, Layers, Loader2, Plus, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { apiFetch } from '../api';
 import { Modal } from '../components/Modal';
-import type { AccountItem } from '../types';
+import type { AccountItem, CuBatchItem } from '../types';
 
 interface AccountsPageProps {
   onRefreshGlobal: () => void;
@@ -32,6 +32,18 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
   const [mode, setMode] = useState('CLI多区域');
   const [budgetLimit, setBudgetLimit] = useState(500);
   const [oauthToken, setOauthToken] = useState('');
+
+  // 90-day CU batches modal state
+  const [batchModalAcc, setBatchModalAcc] = useState<AccountItem | null>(null);
+  const [batchItems, setBatchItems] = useState<CuBatchItem[]>([]);
+  const [batchSummary, setBatchSummary] = useState<{ active_total_cu: number; expiring_soon_cu: number }>({
+    active_total_cu: 0,
+    expiring_soon_cu: 0,
+  });
+  const [batchCu, setBatchCu] = useState(100);
+  const [batchDays, setBatchDays] = useState(90);
+  const [batchNote, setBatchNote] = useState('Colab 90天算力包');
+  const [batchSyncBal, setBatchSyncBal] = useState(false);
 
   // Browser OAuth redirect state
   const [oauthBusy, setOauthBusy] = useState(false);
@@ -248,6 +260,62 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
     }
   };
 
+  const openBatchModal = async (acc: AccountItem) => {
+    setBatchModalAcc(acc);
+    try {
+      const res = await apiFetch<{ batches: CuBatchItem[]; active_total_cu: number; expiring_soon_cu: number }>(
+        `/api/accounts/${acc.id}/cu-batches`
+      );
+      setBatchItems(res.batches);
+      setBatchSummary({ active_total_cu: res.active_total_cu, expiring_soon_cu: res.expiring_soon_cu });
+    } catch (err) {
+      onToast((err as Error).message, 'err');
+    }
+  };
+
+  const handleAddBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchModalAcc) return;
+    try {
+      const res = await apiFetch<{ batches: CuBatchItem[]; active_total_cu: number; expiring_soon_cu: number }>(
+        `/api/accounts/${batchModalAcc.id}/cu-batches`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            granted_cu: batchCu,
+            expires_days: batchDays,
+            note: batchNote,
+            sync_account_balance: batchSyncBal,
+          }),
+        }
+      );
+      setBatchItems(res.batches);
+      setBatchSummary({ active_total_cu: res.active_total_cu, expiring_soon_cu: res.expiring_soon_cu });
+      onToast(`已为「${batchModalAcc.alias}」登记 ${batchCu} CU 算力批次（有效期 ${batchDays} 天）`);
+      await load();
+      onRefreshGlobal();
+    } catch (err) {
+      onToast((err as Error).message, 'err');
+    }
+  };
+
+  const handleDeleteBatch = async (batchId: string) => {
+    if (!batchModalAcc) return;
+    try {
+      const res = await apiFetch<{ batches: CuBatchItem[]; active_total_cu: number; expiring_soon_cu: number }>(
+        `/api/accounts/${batchModalAcc.id}/cu-batches/${batchId}`,
+        { method: 'DELETE' }
+      );
+      setBatchItems(res.batches);
+      setBatchSummary({ active_total_cu: res.active_total_cu, expiring_soon_cu: res.expiring_soon_cu });
+      onToast('已移除算力批次');
+      await load();
+      onRefreshGlobal();
+    } catch (err) {
+      onToast((err as Error).message, 'err');
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Smart Selection Policy */}
@@ -340,7 +408,14 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
                       </div>
                       <div className="text-xs text-[var(--text-muted)]">{acc.email}</div>
                     </td>
-                    <td className="font-bold text-base">{acc.cu_balance.toFixed(1)}</td>
+                    <td className="font-bold text-base">
+                      <div>{acc.cu_balance.toFixed(1)}</div>
+                      {(acc.expiring_soon_cu ?? 0) > 0 && (
+                        <div className="text-[10px] font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-0.5">
+                          <Clock className="w-3 h-3" /> 14天临期 {Number(acc.expiring_soon_cu).toFixed(1)}
+                        </div>
+                      )}
+                    </td>
                     <td>¥{acc.cu_unit_price_cny.toFixed(2)}</td>
                     <td>
                       <div className="text-xs font-medium">亲和：{acc.preferred_region}</div>
@@ -348,7 +423,10 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
                     </td>
                     <td>
                       <div className="text-xs">上限 {acc.budget_limit_cu} CU</div>
-                      <div className="text-[11px] text-[var(--text-muted)]">到期 {acc.expires_at}</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        到期 {acc.earliest_expires_at ? acc.earliest_expires_at.slice(0, 10) : acc.expires_at || '-'}
+                        {acc.earliest_days_left !== null && acc.earliest_days_left !== undefined ? ` (余 ${acc.earliest_days_left}天)` : ''}
+                      </div>
                     </td>
                     <td>
                       {acc.has_token ? (
@@ -381,6 +459,14 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
                           className="p-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openBatchModal(acc)}
+                          title="90 天算力批次与有效期追踪"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-xs hover:bg-[var(--bg-surface-2)] cursor-pointer"
+                        >
+                          <Layers className="w-3 h-3" /> 批次{acc.batch_count ? `(${acc.batch_count})` : ''}
                         </button>
                         <button
                           type="button"
@@ -651,6 +737,106 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
               </div>
             </form>
           )}
+        </div>
+      </Modal>
+
+      {/* 90-day Rolling CU Batches Modal */}
+      <Modal
+        open={Boolean(batchModalAcc)}
+        title={`90 天滚动算力批次 · ${batchModalAcc?.alias || ''}`}
+        onClose={() => setBatchModalAcc(null)}
+        maxWidth="620px"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[var(--bg-surface-2)] border border-[var(--border-subtle)]">
+            <span>
+              批次登记有效总额：<strong>{batchSummary.active_total_cu.toFixed(1)} CU</strong>
+            </span>
+            <span className={batchSummary.expiring_soon_cu > 0 ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-[var(--text-muted)]'}>
+              14 天内临期：{batchSummary.expiring_soon_cu.toFixed(1)} CU（FIFO 优先扣减快过期批次）
+            </span>
+          </div>
+
+          <form onSubmit={handleAddBatch} className="grid grid-cols-2 sm:grid-cols-4 gap-2 items-end">
+            <label className="block">
+              <span className="text-[var(--text-secondary)]">新增额度 (CU)</span>
+              <input
+                type="number"
+                step="0.1"
+                min={0.1}
+                value={batchCu}
+                onChange={(e) => setBatchCu(Number(e.target.value))}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[var(--text-secondary)]">有效天数</span>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={batchDays}
+                onChange={(e) => setBatchDays(Number(e.target.value))}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]"
+              />
+            </label>
+            <label className="block sm:col-span-2">
+              <span className="text-[var(--text-secondary)]">批次备注</span>
+              <input
+                value={batchNote}
+                onChange={(e) => setBatchNote(e.target.value)}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]"
+              />
+            </label>
+            <label className="col-span-2 sm:col-span-3 inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+              <input type="checkbox" checked={batchSyncBal} onChange={(e) => setBatchSyncBal(e.target.checked)} />
+              同步累加到账号总余额 (本地记录未联网对账时勾选)
+            </label>
+            <button type="submit" className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer">
+              + 登记批次
+            </button>
+          </form>
+
+          <div className="space-y-1.5 max-h-[240px] overflow-y-auto">
+            {batchItems.length === 0 ? (
+              <div className="py-6 text-center text-[var(--text-muted)]">暂未登记算力批次，可通过上方表单添加每笔充值/赠送的 90 天算力包</div>
+            ) : (
+              batchItems.map((b) => (
+                <div
+                  key={b.id}
+                  className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] flex items-center justify-between gap-2"
+                >
+                  <div>
+                    <div className="font-semibold flex items-center gap-2">
+                      <span>{b.note || '算力批次'}</span>
+                      {b.is_expired ? (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 text-[10px]">已过期</span>
+                      ) : b.expiring_soon ? (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px]">
+                          余 {b.days_left} 天临期
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                          余 {b.days_left} 天
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                      剩余 {b.remaining_cu.toFixed(1)} / 初始 {b.granted_cu.toFixed(1)} CU · 到期：{b.expires_at.slice(0, 10)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteBatch(b.id)}
+                    className="p-1.5 rounded-lg border border-[var(--border-subtle)] hover:text-rose-500 cursor-pointer"
+                    title="删除该批次"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </Modal>
     </div>

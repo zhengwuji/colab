@@ -477,8 +477,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <span className="text-3xl font-bold tracking-tight">{kpis.total_cu.toFixed(1)}</span>
             <span className="text-xs text-[var(--text-secondary)]">计算单元</span>
           </div>
-          <div className="mt-2 text-xs text-[var(--text-muted)]">
-            可调度 {kpis.schedulable_cu.toFixed(1)} 单元 · 托管 {kpis.account_count} 个账号
+          <div className="mt-2 text-xs text-[var(--text-muted)] space-y-0.5">
+            <div>
+              可调度 {kpis.schedulable_cu.toFixed(1)} 单元 · 托管 {kpis.account_count} 个账号
+            </div>
+            {(kpis.expiring_soon_cu ?? 0) > 0 && (
+              <div className="text-amber-600 dark:text-amber-400 font-medium">
+                14 天内临期：{Number(kpis.expiring_soon_cu).toFixed(1)} CU（{kpis.expiring_accounts_count || 0} 个账号）
+              </div>
+            )}
           </div>
         </div>
 

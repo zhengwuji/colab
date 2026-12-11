@@ -315,6 +315,46 @@ def init_db() -> None:
                 started_at TEXT NOT NULL,
                 finished_at TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS cu_batches (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                granted_cu REAL NOT NULL,
+                remaining_cu REAL NOT NULL,
+                granted_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS racer_presets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT DEFAULT '',
+                gpu_priorities TEXT NOT NULL,
+                min_vram_gb REAL NOT NULL DEFAULT 0.0,
+                account_ids TEXT NOT NULL DEFAULT '[]',
+                regions TEXT NOT NULL DEFAULT '[]',
+                poll_interval_sec INTEGER NOT NULL DEFAULT 5,
+                max_rounds INTEGER NOT NULL DEFAULT 0,
+                fallback_mode TEXT NOT NULL DEFAULT 'timeout_downgrade',
+                downgrade_after_rounds INTEGER NOT NULL DEFAULT 4,
+                sticky_geo INTEGER NOT NULL DEFAULT 1,
+                jitter_enabled INTEGER NOT NULL DEFAULT 1,
+                concurrency INTEGER NOT NULL DEFAULT 3,
+                use_proxy INTEGER NOT NULL DEFAULT 1,
+                high_ram INTEGER NOT NULL DEFAULT 1,
+                target_win_count INTEGER NOT NULL DEFAULT 1,
+                post_win_notebook_id TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workbench_sessions (
+                runtime_id TEXT PRIMARY KEY,
+                cwd TEXT NOT NULL DEFAULT '/content',
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -328,6 +368,8 @@ def init_db() -> None:
             cur.execute("ALTER TABLE race_tasks ADD COLUMN won_count INTEGER NOT NULL DEFAULT 0")
         if "post_win_notebook_id" not in race_cols:
             cur.execute("ALTER TABLE race_tasks ADD COLUMN post_win_notebook_id TEXT DEFAULT ''")
+        if "min_vram_gb" not in race_cols:
+            cur.execute("ALTER TABLE race_tasks ADD COLUMN min_vram_gb REAL NOT NULL DEFAULT 0.0")
 
         rt_cols = {r["name"] for r in cur.execute("PRAGMA table_info(runtimes)").fetchall()}
         for col_name, col_def in [

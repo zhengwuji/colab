@@ -57,8 +57,11 @@ def list_proxies(country: str = "") -> dict[str, Any]:
 
 @router.post("/subscriptions")
 def add_subscription(req: ImportSubscriptionRequest) -> dict[str, Any]:
-    res = import_subscription_nodes(req.name.strip(), req.url.strip(), req.content, req.format)
-    return {"ok": True, **res}
+    try:
+        res = import_subscription_nodes(req.name.strip(), req.url.strip(), req.content, req.format)
+        return {"ok": True, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/subscriptions/{sub_id}")

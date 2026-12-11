@@ -89,11 +89,17 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({ onRefreshGlobal, onToa
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await apiFetch<{ imported_count: number }>('/api/proxies/subscriptions', {
+      const res = await apiFetch<{
+        imported_count: number;
+        diagnostics?: { detected_format_label?: string; total_candidates?: number; skipped?: Record<string, number> };
+      }>('/api/proxies/subscriptions', {
         method: 'POST',
         body: JSON.stringify({ name: subName, url: subUrl, content: subContent }),
       });
-      onToast(`订阅导入成功：新增 ${res.imported_count} 个区域代理节点`);
+      const fmtLabel = res.diagnostics?.detected_format_label ? `（格式：${res.diagnostics.detected_format_label}）` : '';
+      const skippedEntries = Object.values(res.diagnostics?.skipped || {}).reduce((a, b) => a + b, 0);
+      const skipNote = skippedEntries > 0 ? ` · 自动跳过策略组/重复等 ${skippedEntries} 条` : '';
+      onToast(`订阅导入成功${fmtLabel}：新增 ${res.imported_count} 个区域代理节点${skipNote}`);
       setImportOpen(false);
       setSubName('');
       setSubUrl('');

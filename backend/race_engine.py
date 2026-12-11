@@ -8,7 +8,13 @@ import random
 from datetime import datetime, timezone
 from typing import Any
 
-from .colab_driver import ProbeResult, probe_colab_gpu, release_colab_runtime
+from .colab_driver import (
+    ProbeResult,
+    check_allocation_rejection,
+    format_probe_error_cn,
+    probe_colab_gpu,
+    release_with_guard,
+)
 from .config import GPU_TIER_MAP, REGION_MAP
 from .database import db_cursor, local_hm, new_id, rows_to_dicts, utc_now_iso
 from .notifier import notify_race_won
@@ -112,6 +118,7 @@ class RaceEngine:
         high_ram: bool = bool(config.get("high_ram", True))
         target_win_count: int = max(1, min(5, int(config.get("target_win_count", 1))))
         post_win_notebook_id: str = str(config.get("post_win_notebook_id") or "").strip()
+        min_vram_gb: float = max(0.0, float(config.get("min_vram_gb") or 0.0))
 
         with db_cursor() as cur:
             if account_ids:
@@ -136,8 +143,8 @@ class RaceEngine:
                     id, title, status, gpu_priorities, account_ids, regions,
                     poll_interval_sec, max_rounds, current_round, fallback_mode,
                     downgrade_after_rounds, sticky_geo, jitter_enabled,
-                    target_win_count, won_count, post_win_notebook_id, started_at
-                ) VALUES (?, '多区域并发抢卡', 'running', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?)
+                    target_win_count, won_count, post_win_notebook_id, min_vram_gb, started_at
+                ) VALUES (?, '多区域并发抢卡', 'running', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -152,6 +159,7 @@ class RaceEngine:
                     1 if jitter_enabled else 0,
                     target_win_count,
                     post_win_notebook_id,
+                    min_vram_gb,
                     now_iso,
                 ),
             )
@@ -175,6 +183,7 @@ class RaceEngine:
                 high_ram=high_ram,
                 target_win_count=target_win_count,
                 post_win_notebook_id=post_win_notebook_id,
+                min_vram_gb=min_vram_gb,
             )
         )
         return {"task_id": task_id, "status": "running"}
@@ -257,7 +266,7 @@ class RaceEngine:
             if not res.ok:
                 self.emit_log(
                     task_id,
-                    f"直连探测（账号 {account['alias']} · {target_gpu} · {'高内存' if high_ram else '标准内存'}）：{res.error}",
+                    f"直连探测（账号 {account['alias']} · {target_gpu} · {'高内存' if high_ram else '标准内存'}）：{format_probe_error_cn(res.error)}",
                     round_num=round_num,
                     level="warn",
                     event_type="probe_miss",
@@ -336,10 +345,12 @@ class RaceEngine:
         high_ram: bool = True,
         target_win_count: int = 1,
         post_win_notebook_id: str = "",
+        min_vram_gb: float = 0.0,
     ) -> None:
+        vram_note = f"，最低显存：≥{min_vram_gb:.0f}GB" if min_vram_gb > 0 else ""
         self.emit_log(
             task_id,
-            f"已建立魔鬼colab辅助并发抢卡实时事件流（目标抢卡：{target_win_count} 张，内存规格：{'高内存 High-RAM' if high_ram else '标准内存'}，亲和防跨洲：{'开启' if sticky_geo else '关闭'}）",
+            f"已建立魔鬼colab辅助并发抢卡实时事件流（目标抢卡：{target_win_count} 张，内存规格：{'高内存 High-RAM' if high_ram else '标准内存'}{vram_note}，亲和防跨洲：{'开启' if sticky_geo else '关闭'}）",
             round_num=0,
             level="info",
             event_type="init",
@@ -423,10 +434,25 @@ class RaceEngine:
                                 account_alias=acc["alias"],
                                 country_code=reg,
                             )
-                        if res.ok and winner is None:
-                            winner = (acc, reg, gpu, res)
-                        elif res.ok and winner is not None:
-                            extra_allocated.append((res.runtime_id, acc["id"]))
+                        if res.ok:
+                            rejection = check_allocation_rejection(gpu_priorities, min_vram_gb, res.allocated_gpu or gpu, res.allocated_vram_gb)
+                            if rejection:
+                                await release_with_guard(res.runtime_id, account_id=acc["id"])
+                                self.emit_log(
+                                    task_id,
+                                    f"账号「{acc['alias']}」探测到 {res.allocated_gpu or gpu}，{rejection}",
+                                    round_num=round_num,
+                                    level="warn",
+                                    event_type="hardware_rejected",
+                                    account_alias=acc["alias"],
+                                    country_code=reg,
+                                    country_name=REGION_MAP.get(reg, {}).get("name", reg),
+                                )
+                                continue
+                            if winner is None:
+                                winner = (acc, reg, res.allocated_gpu or gpu, res)
+                            else:
+                                extra_allocated.append((res.runtime_id, acc["id"]))
 
                     if winner is not None and pending:
                         cancel_count = len(pending)
@@ -437,7 +463,7 @@ class RaceEngine:
                             if isinstance(r, tuple) and len(r) == 4 and r[3].ok:
                                 extra_allocated.append((r[3].runtime_id, r[0]["id"]))
                         for redundant_rt, redundant_acc in extra_allocated:
-                            await release_colab_runtime(redundant_rt, account_id=redundant_acc)
+                            await release_with_guard(redundant_rt, account_id=redundant_acc)
                         self.emit_log(
                             task_id,
                             f"已有达标显卡胜出，已执行两阶段安全取消 {cancel_count} 个在途并发探测协程"

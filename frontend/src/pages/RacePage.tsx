@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   BellRing,
+  BookmarkPlus,
   Copy,
   Flame,
   Globe,
@@ -19,7 +20,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiFetch, formatTimeShort } from '../api';
-import type { GpuTier, PageKey, RaceLogItem, RaceTaskItem, RegionSummary } from '../types';
+import type { GpuTier, PageKey, RaceLogItem, RacerPresetItem, RaceTaskItem, RegionSummary } from '../types';
 import { playVictoryChime, unlockAlarmAudio } from '../utils/alarmAudio';
 
 interface RaceStatePayload {
@@ -30,6 +31,7 @@ interface RaceStatePayload {
   accounts: Array<{ id: string; alias: string; cu_balance: number; mode: string; preferred_region: string; status: string }>;
   notebooks?: Array<{ id: string; name: string; filename: string }>;
   tasks: RaceTaskItem[];
+  presets?: RacerPresetItem[];
   latest_task_id: string | null;
   logs: RaceLogItem[];
   heatmap: Array<{ region_code: string; region_name: string; attempts: number; hits: number; hit_rate_pct: number }>;
@@ -68,6 +70,9 @@ export const RacePage: React.FC<RacePageProps> = ({
   const [concurrency, setConcurrency] = useState(3);
   const [targetWinCount, setTargetWinCount] = useState(1);
   const [postWinNotebookId, setPostWinNotebookId] = useState('');
+  const [minVramGb, setMinVramGb] = useState(0);
+  const [presetName, setPresetName] = useState('');
+  const [savingPreset, setSavingPreset] = useState(false);
 
   // Terminal state
   const [logs, setLogs] = useState<RaceLogItem[]>([]);
@@ -203,6 +208,7 @@ export const RacePage: React.FC<RacePageProps> = ({
           concurrency,
           target_win_count: targetWinCount,
           post_win_notebook_id: postWinNotebookId,
+          min_vram_gb: minVramGb,
         }),
       });
       setViewingTaskId(res.task_id);
@@ -212,6 +218,72 @@ export const RacePage: React.FC<RacePageProps> = ({
       onToast((e as Error).message, 'err');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const applyPreset = (p: RacerPresetItem) => {
+    setSelectedGpus(p.gpu_priorities.length ? p.gpu_priorities : ['G4-Blackwell-96GB']);
+    setMinVramGb(Number(p.min_vram_gb || 0));
+    if (p.account_ids?.length) setSelectedAccountIds(p.account_ids);
+    if (p.regions?.length) setSelectedRegions(p.regions);
+    setPollInterval(Number(p.poll_interval_sec || 5));
+    setMaxRounds(Number(p.max_rounds || 0));
+    setFallbackMode(p.fallback_mode || 'timeout_downgrade');
+    setDowngradeRounds(Number(p.downgrade_after_rounds || 4));
+    setStickyGeo(Boolean(p.sticky_geo));
+    setJitterEnabled(Boolean(p.jitter_enabled));
+    setConcurrency(Number(p.concurrency || 3));
+    setUseProxy(Boolean(p.use_proxy));
+    setHighRam(Boolean(p.high_ram));
+    setTargetWinCount(Number(p.target_win_count || 1));
+    setPostWinNotebookId(p.post_win_notebook_id || '');
+    onToast(`已加载抢卡预设「${p.name}」`);
+  };
+
+  const handleSavePreset = async () => {
+    const name = presetName.trim();
+    if (!name) return onToast('请输入预设方案名称', 'err');
+    if (selectedGpus.length === 0) return onToast('请先选择至少一个目标算力卡档位', 'err');
+    setSavingPreset(true);
+    try {
+      await apiFetch('/api/race/presets', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          gpu_priorities: selectedGpus,
+          min_vram_gb: minVramGb,
+          account_ids: selectedAccountIds,
+          regions: selectedRegions,
+          poll_interval_sec: pollInterval,
+          max_rounds: maxRounds,
+          fallback_mode: fallbackMode,
+          downgrade_after_rounds: downgradeRounds,
+          sticky_geo: stickyGeo,
+          jitter_enabled: jitterEnabled,
+          concurrency,
+          use_proxy: useProxy,
+          high_ram: highRam,
+          target_win_count: targetWinCount,
+          post_win_notebook_id: postWinNotebookId,
+        }),
+      });
+      setPresetName('');
+      onToast(`已保存抢卡预设「${name}」`);
+      await loadState();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleDeletePreset = async (id: string, name: string) => {
+    try {
+      await apiFetch(`/api/race/presets/${id}`, { method: 'DELETE' });
+      onToast(`已删除预设「${name}」`);
+      await loadState();
+    } catch (e) {
+      onToast((e as Error).message, 'err');
     }
   };
 
@@ -319,6 +391,51 @@ export const RacePage: React.FC<RacePageProps> = ({
           >
             {state.running ? '● 竞速中' : '● 待命'}
           </span>
+        </div>
+
+        {/* Racer Strategy Presets Bar */}
+        <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-[var(--text-secondary)]">策略预设方案 ({(state.presets || []).length})</span>
+            <div className="flex items-center gap-1.5">
+              <input
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+                placeholder="输入方案名（如 96G旗舰）"
+                className="w-36 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs"
+              />
+              <button
+                type="button"
+                disabled={savingPreset}
+                onClick={handleSavePreset}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" /> 存为预设
+              </button>
+            </div>
+          </div>
+          {(state.presets || []).length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {(state.presets || []).map((p) => (
+                <div
+                  key={p.id}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-blue-500/30 bg-blue-500/8 text-blue-700 dark:text-blue-300"
+                >
+                  <button type="button" onClick={() => applyPreset(p)} className="font-semibold hover:underline cursor-pointer">
+                    {p.name}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePreset(p.id, p.name)}
+                    title={`删除预设 ${p.name}`}
+                    className="opacity-70 hover:text-rose-500 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* 01 All Supported Colab Accelerators Priority Grid + High-RAM Toggle */}
@@ -537,9 +654,23 @@ export const RacePage: React.FC<RacePageProps> = ({
             </label>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
             <label className="block">
-              <span className="text-[var(--text-secondary)]">目标抢卡数量 (1~5 张，多卡齐开)</span>
+              <span className="text-[var(--text-secondary)]">最低显存拦截 (防降配误收)</span>
+              <select
+                value={minVramGb}
+                onChange={(e) => setMinVramGb(Number(e.target.value))}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]"
+              >
+                <option value={0}>不限显存</option>
+                <option value={24}>≥ 24 GB (L4+)</option>
+                <option value={40}>≥ 40 GB (A100-40G+)</option>
+                <option value={80}>≥ 80 GB (A100-80G / H100)</option>
+                <option value={96}>≥ 96 GB (Blackwell)</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="text-[var(--text-secondary)]">目标抢卡数量 (1~5 张)</span>
               <input
                 type="number"
                 min={1}
@@ -550,16 +681,16 @@ export const RacePage: React.FC<RacePageProps> = ({
               />
             </label>
             <label className="block">
-              <span className="text-[var(--text-secondary)]">抢卡胜出后自动预热 .ipynb（可选）</span>
+              <span className="text-[var(--text-secondary)]">抢卡胜出后自动预热 .ipynb</span>
               <select
                 value={postWinNotebookId}
                 onChange={(e) => setPostWinNotebookId(e.target.value)}
                 className="mt-1 w-full px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]"
               >
-                <option value="">不自动执行（仅永久保活待命）</option>
+                <option value="">不自动执行（仅永久保活）</option>
                 {(state.notebooks || []).map((nb) => (
                   <option key={nb.id} value={nb.id}>
-                    胜出后自动运行：{nb.name}
+                    运行：{nb.name}
                   </option>
                 ))}
               </select>

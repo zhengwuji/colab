@@ -310,3 +310,60 @@ def test_full_platform_workflow(tmp_path: Path):
         assert mw_task["target_win_count"] == 2
         assert mw_task["won_count"] >= 1
         assert mw_task["status"] == "won"
+
+        # 12. Colab-Fleet Adopted Features: CU Batches, Presets, VRAM Check, Error Separation, Workbench cd/templates, Proxy HTML Guard
+        from backend.colab_driver import _is_proxy_transport_error, check_allocation_rejection, format_probe_error_cn
+        from backend.cu_batches import deduct_cu_fifo
+
+        assert _is_proxy_transport_error(Exception("503 Service Unavailable"), "HTTP 503 Service Unavailable", has_proxy=True) is False
+        assert _is_proxy_transport_error(Exception("ProxyError: Cannot connect to proxy"), "Unable to connect to proxy 127.0.0.1", has_proxy=True) is True
+        assert "503" in format_probe_error_cn("HTTP 503 Service Unavailable")
+        assert "A100-40GB" in check_allocation_rejection(["A100-80GB"], 0.0, "A100-40GB", 40.0)
+        assert "低于下限" in check_allocation_rejection(["L4-24GB"], 40.0, "L4-24GB", 24.0)
+        assert check_allocation_rejection(["A100-80GB", "L4-24GB"], 24.0, "L4-24GB", 24.0) == ""
+
+        # CU Batches (90-day + 14-day expiring warning + FIFO deduction)
+        acc_id = client.get("/api/accounts").json()["accounts"][0]["id"]
+        b1 = client.post(f"/api/accounts/{acc_id}/cu-batches", json={"granted_cu": 50.0, "expires_days": 5, "note": "临期5天测试包"})
+        assert b1.status_code == 200 and b1.json()["expiring_soon_cu"] >= 50.0
+        b2 = client.post(f"/api/accounts/{acc_id}/cu-batches", json={"granted_cu": 100.0, "expires_days": 90, "note": "90天主力包"})
+        assert b2.status_code == 200 and b2.json()["active_total_cu"] >= 150.0
+        ov_soon = client.get("/api/overview").json()
+        assert ov_soon["kpis"]["expiring_soon_cu"] >= 50.0
+        deducted = deduct_cu_fifo(acc_id, 60.0)
+        assert deducted == 60.0
+        after_b = client.get(f"/api/accounts/{acc_id}/cu-batches").json()
+        assert after_b["batches"][0]["remaining_cu"] == 0.0
+        assert after_b["batches"][1]["remaining_cu"] == 90.0
+
+        # Racer Presets CRUD + duplicate guard
+        p_create = client.post(
+            "/api/race/presets",
+            json={"name": "测试旗舰96G", "gpu_priorities": ["G4-Blackwell-96GB"], "min_vram_gb": 80.0, "regions": ["SE", "US"]},
+        )
+        assert p_create.status_code == 200 and p_create.json()["preset"]["min_vram_gb"] == 80.0
+        assert client.post("/api/race/presets", json={"name": "测试旗舰96G", "gpu_priorities": ["L4-24GB"]}).status_code == 409
+        pid = p_create.json()["preset"]["id"]
+        assert client.delete(f"/api/race/presets/{pid}").json()["deleted"] is True
+
+        # Workbench persistent cd + 6 ops templates + file read + path traversal rejection
+        tpls = client.get("/api/runtimes/ops-templates").json()["templates"]
+        assert len(tpls) == 6
+        cd_res = client.post(f"/api/runtimes/{fwd_rt_id}/terminal", json={"command": "cd /workspace/sub", "language": "bash"}).json()
+        assert cd_res["cwd"] == "/workspace/sub"
+        pwd_res = client.post(f"/api/runtimes/{fwd_rt_id}/terminal", json={"command": "pwd", "language": "bash"}).json()
+        assert pwd_res["output"] == "/workspace/sub"
+        client.post(f"/api/runtimes/{fwd_rt_id}/files", json={"path": "/workspace/note.txt", "content": "ok-data", "is_dir": False})
+        fread = client.post(f"/api/runtimes/{fwd_rt_id}/files/read", json={"path": "/workspace/note.txt"})
+        assert fread.status_code == 200 and fread.json()["content"] == "ok-data"
+        escape_try = client.post(f"/api/runtimes/{fwd_rt_id}/files/read", json={"path": "../../etc/passwd"})
+        assert escape_try.status_code == 400
+
+        # Proxy HTML firewall detection + Sing-box/hy2 parser diagnostics
+        html_sub = client.post("/api/proxies/subscriptions", json={"name": "CF网页测试", "content": "<!DOCTYPE html><html>Just a moment...</html>"})
+        assert html_sub.status_code == 400
+        json_sub = client.post(
+            "/api/proxies/subscriptions",
+            json={"name": "SingBox测试", "content": _json.dumps({"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "hysteria2", "tag": "JP-Tokyo-01", "server": "1.2.3.4", "server_port": 443}]})},
+        )
+        assert json_sub.status_code == 200 and json_sub.json()["imported_count"] == 1

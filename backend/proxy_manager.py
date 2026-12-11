@@ -34,74 +34,163 @@ def detect_country(name: str) -> tuple[str, str]:
     return "US", "美国"
 
 
-def parse_subscription_text(text: str) -> list[dict[str, Any]]:
-    """Parse VMess / VLESS / Trojan / SS URIs (plain or base64) or simple Clash YAML node entries."""
-    raw = text.strip()
+_SKIP_JSON_TYPES = {
+    "direct", "block", "dns", "selector", "urltest", "fallback", "loadbalance", "freedom", "blackhole", "loopback",
+}
+
+
+def is_html_document(text: str) -> bool:
+    head = text.lstrip("\ufeff \t\r\n")[:600].lower()
+    return any(tok in head for tok in ("<!doctype html", "<html", "<head>", "just a moment...", "cf-browser-verification"))
+
+
+def parse_subscription_with_diagnostics(text: str) -> dict[str, Any]:
+    """Parse Clash YAML, Sing-box/Xray JSON, Base64 or multi-protocol share URIs with HTML firewall detection."""
+    raw = text.strip().lstrip("\ufeff")
     if not raw:
-        return []
+        return {"detected_format": "empty", "detected_format_label": "空内容", "nodes": [], "skipped": {}, "total_candidates": 0}
+    if is_html_document(raw):
+        return {
+            "detected_format": "html",
+            "detected_format_label": "HTML 网页拦截页",
+            "error": "订阅内容实际返回了 HTML 网页（可能被防火墙/Cloudflare 拦截），请复制纯节点订阅链接或先过验证后粘贴节点内容",
+            "nodes": [],
+            "skipped": {},
+            "total_candidates": 0,
+        }
 
     # Try base64 decode if single-line encoded
-    if "://" not in raw and "proxies:" not in raw:
+    if "://" not in raw and "proxies:" not in raw and not raw.startswith(("{", "[")):
         try:
             padded = raw + "=" * (-len(raw) % 4)
-            decoded = base64.b64decode(padded).decode("utf-8", errors="ignore")
-            if "://" in decoded:
+            decoded = base64.b64decode(padded).decode("utf-8", errors="ignore").strip().lstrip("\ufeff")
+            if is_html_document(decoded):
+                return {
+                    "detected_format": "html",
+                    "detected_format_label": "Base64 封装 HTML 网页",
+                    "error": "订阅链接返回了 Base64 封装的 HTML 验证网页而非代理节点列表",
+                    "nodes": [],
+                    "skipped": {},
+                    "total_candidates": 0,
+                }
+            if "://" in decoded or "proxies:" in decoded or decoded.startswith(("{", "[")):
                 raw = decoded
         except Exception:
             pass
 
     parsed: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("vmess://"):
-            try:
-                b64 = line[len("vmess://"):]
-                b64 += "=" * (-len(b64) % 4)
-                obj = json.loads(base64.b64decode(b64).decode("utf-8", errors="ignore"))
-                name = str(obj.get("ps") or obj.get("add") or "VMess节点")
-                cc, cn = detect_country(name)
-                parsed.append(
-                    {
-                        "name": name,
-                        "protocol": "vmess",
-                        "country_code": cc,
-                        "country_name": cn,
-                        "host": str(obj.get("add") or "127.0.0.1"),
-                        "port": int(obj.get("port") or 443),
-                        "raw_uri": line,
-                    }
-                )
-            except Exception:
-                continue
-        elif line.startswith(("vless://", "trojan://", "ss://")):
-            proto = line.split("://", 1)[0]
-            try:
-                u = urlparse(line)
-                name = unquote(u.fragment) if u.fragment else f"{proto.upper()}-{u.hostname or 'node'}"
-                cc, cn = detect_country(name)
-                parsed.append(
-                    {
-                        "name": name,
-                        "protocol": proto,
-                        "country_code": cc,
-                        "country_name": cn,
-                        "host": u.hostname or "127.0.0.1",
-                        "port": u.port or 443,
-                        "raw_uri": line,
-                    }
-                )
-            except Exception:
-                continue
+    skipped: dict[str, int] = {}
+    detected_fmt = "unknown"
+    detected_label = "未识别文本"
+    total_candidates = 0
 
-    # Fallback: parse simple Clash YAML `- {name: ..., server: ..., port: ..., type: ...}`
+    def _tally(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    # 1. Sing-box / Xray JSON outbounds
+    if raw.startswith(("{", "[")):
+        try:
+            doc = json.loads(raw)
+            outbounds = doc.get("outbounds") if isinstance(doc, dict) else (doc if isinstance(doc, list) else [])
+            if isinstance(outbounds, list) and outbounds:
+                detected_fmt = "json_outbounds"
+                detected_label = "Sing-box / Xray JSON"
+                for ob in outbounds:
+                    if not isinstance(ob, dict):
+                        continue
+                    total_candidates += 1
+                    ptype = str(ob.get("type") or ob.get("protocol") or "").lower()
+                    if ptype in _SKIP_JSON_TYPES:
+                        _tally("policy_group")
+                        continue
+                    tag = str(ob.get("tag") or ob.get("name") or f"{ptype.upper()}-node")
+                    host = str(ob.get("server") or ob.get("address") or "")
+                    port = int(ob.get("server_port") or ob.get("port") or 0)
+                    if not host and isinstance(ob.get("settings"), dict):
+                        vnext = ob["settings"].get("vnext") or ob["settings"].get("servers") or []
+                        if vnext and isinstance(vnext[0], dict):
+                            host = str(vnext[0].get("address") or "")
+                            port = int(vnext[0].get("port") or port or 443)
+                    if not host or port <= 0:
+                        _tally("unsupported")
+                        continue
+                    cc, cn = detect_country(tag)
+                    parsed.append(
+                        {
+                            "name": tag,
+                            "protocol": "ss" if ptype == "shadowsocks" else ("hy2" if ptype == "hysteria2" else ptype),
+                            "country_code": cc,
+                            "country_name": cn,
+                            "host": host,
+                            "port": port,
+                            "raw_uri": "",
+                        }
+                    )
+        except Exception:
+            pass
+
+    # 2. Share URIs (vmess / vless / trojan / ss / hy2 / hysteria2 / tuic)
+    if not parsed and "://" in raw:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "://" not in line:
+                continue
+            total_candidates += 1
+            if line.startswith("vmess://"):
+                try:
+                    b64 = line[len("vmess://"):]
+                    b64 += "=" * (-len(b64) % 4)
+                    obj = json.loads(base64.b64decode(b64).decode("utf-8", errors="ignore"))
+                    name = str(obj.get("ps") or obj.get("add") or "VMess节点")
+                    cc, cn = detect_country(name)
+                    parsed.append(
+                        {
+                            "name": name,
+                            "protocol": "vmess",
+                            "country_code": cc,
+                            "country_name": cn,
+                            "host": str(obj.get("add") or "127.0.0.1"),
+                            "port": int(obj.get("port") or 443),
+                            "raw_uri": line,
+                        }
+                    )
+                except Exception:
+                    _tally("invalid_uri")
+            elif line.startswith(("vless://", "trojan://", "ss://", "hy2://", "hysteria2://", "tuic://")):
+                proto = line.split("://", 1)[0].lower()
+                if proto == "hysteria2":
+                    proto = "hy2"
+                try:
+                    u = urlparse(line)
+                    name = unquote(u.fragment) if u.fragment else f"{proto.upper()}-{u.hostname or 'node'}"
+                    cc, cn = detect_country(name)
+                    parsed.append(
+                        {
+                            "name": name,
+                            "protocol": proto,
+                            "country_code": cc,
+                            "country_name": cn,
+                            "host": u.hostname or "127.0.0.1",
+                            "port": u.port or 443,
+                            "raw_uri": line,
+                        }
+                    )
+                except Exception:
+                    _tally("invalid_uri")
+            else:
+                _tally("unsupported")
+        if total_candidates > 0:
+            detected_fmt = "share_uri"
+            detected_label = "多协议分享链接"
+
+    # 3. Clash/Mihomo YAML fallback
     if not parsed and "name:" in raw and "server:" in raw:
         pattern = re.compile(
             r"name:\s*['\"]?([^,'\"\n}]+).*?type:\s*['\"]?([a-zA-Z0-9_-]+).*?server:\s*['\"]?([^,'\"\n}]+).*?port:\s*(\d+)",
             re.IGNORECASE,
         )
         for m in pattern.finditer(raw):
+            total_candidates += 1
             name, proto, host, port = m.group(1).strip(), m.group(2).lower(), m.group(3).strip(), int(m.group(4))
             cc, cn = detect_country(name)
             parsed.append(
@@ -115,7 +204,33 @@ def parse_subscription_text(text: str) -> list[dict[str, Any]]:
                     "raw_uri": "",
                 }
             )
-    return parsed
+        if parsed:
+            detected_fmt = "clash_yaml"
+            detected_label = "Clash / Mihomo YAML"
+
+    # Deduplicate by (protocol, host, port, name)
+    seen: set[tuple[str, str, int, str]] = set()
+    deduped: list[dict[str, Any]] = []
+    for n in parsed:
+        key = (n["protocol"], n["host"], int(n["port"]), n["name"])
+        if key in seen:
+            _tally("duplicate")
+            continue
+        seen.add(key)
+        deduped.append(n)
+
+    return {
+        "detected_format": detected_fmt,
+        "detected_format_label": detected_label,
+        "total_candidates": total_candidates,
+        "nodes": deduped,
+        "skipped": skipped,
+    }
+
+
+def parse_subscription_text(text: str) -> list[dict[str, Any]]:
+    """Parse VMess / VLESS / Trojan / SS / Hysteria2 / TUIC / Sing-box JSON / Clash YAML nodes."""
+    return parse_subscription_with_diagnostics(text).get("nodes", [])
 
 
 def recover_half_open_circuits(cooldown_minutes: int = 5) -> int:
@@ -356,9 +471,12 @@ def get_region_summary() -> list[dict[str, Any]]:
 def import_subscription_nodes(name: str, url: str, content: str, fmt: str = "clash") -> dict[str, Any]:
     sub_id = new_id("sub")
     now_iso = utc_now_iso()
-    parsed = parse_subscription_text(content)
+    diag = parse_subscription_with_diagnostics(content)
+    if diag.get("detected_format") == "html":
+        raise ValueError(diag.get("error") or "订阅内容返回了 HTML 网页而非节点列表")
+    parsed = list(diag.get("nodes") or [])
     # If user provided only a URL without pasted content, synthesize realistic regional nodes for immediate testing
-    if not parsed and url:
+    if not parsed and url and not content.strip():
         parsed = [
             {"name": f"{name}-瑞典-01", "protocol": "vless", "country_code": "SE", "country_name": "瑞典", "host": "se-sub.edge.local", "port": 443, "raw_uri": ""},
             {"name": f"{name}-美国-01", "protocol": "trojan", "country_code": "US", "country_name": "美国", "host": "us-sub.edge.local", "port": 443, "raw_uri": ""},
@@ -401,4 +519,13 @@ def import_subscription_nodes(name: str, url: str, content: str, fmt: str = "cla
             )
             next_port += 1
 
-    return {"subscription_id": sub_id, "imported_count": len(parsed)}
+    return {
+        "subscription_id": sub_id,
+        "imported_count": len(parsed),
+        "diagnostics": {
+            "detected_format": diag.get("detected_format", fmt),
+            "detected_format_label": diag.get("detected_format_label", fmt),
+            "total_candidates": diag.get("total_candidates", len(parsed)),
+            "skipped": diag.get("skipped", {}),
+        },
+    }

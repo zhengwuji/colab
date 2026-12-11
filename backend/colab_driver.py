@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -37,6 +38,105 @@ class ProbeResult:
     token_expires_at: str = ""
     error: str = ""
     latency_ms: int = 120
+
+
+_SECRET_PAT = re.compile(r"(1//[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{16,}|AIza[0-9A-Za-z_-]{16,}|(?:token|key|secret)=[^\s&\"']+)", re.IGNORECASE)
+
+
+def sanitize_error_text(raw: str, max_len: int = 220) -> str:
+    cleaned = _SECRET_PAT.sub("[REDACTED]", str(raw or ""))
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def format_probe_error_cn(raw: str) -> str:
+    """Translate noisy Google Colab / HTTP / proxy errors into clean Simplified Chinese without tripping false proxy alerts."""
+    sanitized = sanitize_error_text(raw, 220)
+    if not sanitized:
+        return "探测未命中，将按策略继续轮询"
+    low = sanitized.lower()
+    if "谷歌机房分配显卡等待超时" in sanitized or "暂无空闲" in sanitized or "通道健康" in sanitized:
+        return sanitized
+    if any(k in low for k in ("proxyerror", "unable to connect to proxy", "socks", "proxy", "connection refused")) and "503" not in low:
+        return f"区域代理出口连接失败（{sanitized[:90]}）"
+    if "503" in low or "service unavailable" in low or "no backends" in low or "unavailable" in low:
+        return "目标机房当前无空闲显卡库存（503，代理通道健康）"
+    if "429" in low or "too many" in low or "quota" in low or "usage limit" in low or "exhausted" in low:
+        return "触发 Google Colab 临时限流或配额上限（429），已自动冷却切换"
+    if "401" in low or "403" in low or "unauthenticated" in low or "invalid_grant" in low:
+        return "Google OAuth 凭据已失效或权限不足，请在账号池重新一键授权"
+    if "read timed out" in low or "readtimeout" in low or "deadline" in low:
+        return "谷歌机房分配显卡等待超时（代理通道健康，不误熔断）"
+    return sanitized
+
+
+def _is_proxy_transport_error(exc: Exception, err_txt: str, has_proxy: bool) -> bool:
+    """Strictly separate proxy dial/connect failures from upstream Google HTTP 503/429/ReadTimeout responses."""
+    if not has_proxy:
+        return False
+    low = err_txt.lower()
+    exc_name = type(exc).__name__.lower()
+    # Explicit HTTP status errors from Colab API mean the tunnel connected fine!
+    if any(code in low for code in ("http 503", "503 service unavailable", "429 ", "401 ", "403 ", "400 ", "read timed out", "readtimeout")):
+        return False
+    if "proxyerror" in exc_name or "proxy" in low or "socks" in low:
+        return True
+    if ("connecttimeout" in exc_name or "connect timed out" in low or "connection refused" in low or "127.0.0.1" in low) and "colab.research.google.com" not in low:
+        return True
+    return False
+
+
+def check_allocation_rejection(
+    gpu_priorities: list[str],
+    min_vram_gb: float,
+    allocated_gpu: str,
+    verified_vram_gb: float,
+) -> str:
+    """Reject allocated runtimes that fall short of min_vram_gb or A100-80G exact capacity requirements."""
+    if min_vram_gb > 0 and verified_vram_gb > 0 and verified_vram_gb + 0.5 < min_vram_gb:
+        return f"实测显存 {verified_vram_gb:.1f} GB 低于下限 {min_vram_gb:.1f} GB，已安全退回重抢"
+    upper_gpu = (allocated_gpu or "").upper()
+    wants_only_a100_80 = ("A100-80GB" in gpu_priorities) and ("A100-40GB" not in gpu_priorities)
+    if wants_only_a100_80 and "A100" in upper_gpu and verified_vram_gb > 0 and verified_vram_gb < 60.0 and len(gpu_priorities) == 1:
+        return f"实测为 A100-40GB（{verified_vram_gb:.1f} GB），未达 80GB 档位要求"
+    return ""
+
+
+def _probe_real_gpu_spec_sync(proxy_url: str, proxy_token: str) -> tuple[str, float] | None:
+    """Best-effort fast hardware check on newly assigned Colab runtime to distinguish A100-40G vs 80G."""
+    if not proxy_url or not proxy_token:
+        return None
+    rt = ColabRuntime(proxy_url, proxy_token, session_name="devil-hw-check")
+    try:
+        out_chunks: list[str] = []
+        outputs = rt.execute_code(
+            "import subprocess\n"
+            "r = subprocess.run('nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits', shell=True, capture_output=True, text=True)\n"
+            "print(r.stdout.strip())\n",
+            timeout=8.0,
+        )
+        for o in outputs:
+            if o.get("output_type") == "stream":
+                txt = o.get("text", "")
+                out_chunks.append("".join(txt) if isinstance(txt, list) else str(txt))
+        raw = "".join(out_chunks).strip()
+        for line in raw.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    return parts[0], round(float(parts[1]) / 1024.0, 1)
+                except ValueError:
+                    continue
+    except Exception:
+        return None
+    finally:
+        try:
+            rt.stop(shutdown_kernel=False)
+        except Exception:
+            pass
+    return None
 
 
 def build_authorized_session(account_id: str, proxy_port: int | None = None) -> tuple[dict[str, Any], Credentials, AuthorizedSession] | None:
@@ -110,10 +210,21 @@ def _assign_via_oauth_sync(
         exp_sec = int(getattr(pinfo, "token_expires_in_seconds", 3600) or 3600)
         exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=exp_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+        detected_gpu = target_gpu
+        verified_vram = float(tier["vram_gb"])
+        if target_gpu in {"A100-80GB", "A100-40GB"} and p_url and p_tok:
+            spec = _probe_real_gpu_spec_sync(p_url, p_tok)
+            if spec:
+                hw_name, hw_vram = spec
+                if hw_vram > 0:
+                    verified_vram = hw_vram
+                if "A100" in hw_name.upper():
+                    detected_gpu = "A100-80GB" if hw_vram >= 65.0 else "A100-40GB"
+
         return ProbeResult(
             ok=True,
-            allocated_gpu=target_gpu,
-            allocated_vram_gb=float(tier["vram_gb"]),
+            allocated_gpu=detected_gpu,
+            allocated_vram_gb=verified_vram,
             runtime_id=endpoint,
             endpoint_url=f"http://127.0.0.1:8765/runtime/{endpoint}",
             proxy_url=p_url,
@@ -125,9 +236,15 @@ def _assign_via_oauth_sync(
         lat_ms = int((time.perf_counter() - t0) * 1000)
         err_txt = str(exc)
         low = err_txt.lower()
-        is_proxy = bool(proxy_node) and any(k in low for k in ("proxy", "connection refused", "timed out", "connecttimeout", "max retries"))
+        is_proxy = _is_proxy_transport_error(exc, err_txt, proxy_node is not None)
         is_rate_limit = any(k in low for k in ("429", "too many", "quota", "usage limit", "exhausted", "cooldown"))
-        return ProbeResult(ok=False, proxy_failed=is_proxy, rate_limited=is_rate_limit, error=err_txt[:260], latency_ms=lat_ms)
+        return ProbeResult(
+            ok=False,
+            proxy_failed=is_proxy,
+            rate_limited=is_rate_limit,
+            error=format_probe_error_cn(err_txt),
+            latency_ms=lat_ms,
+        )
 
 
 async def _probe_simulation(
@@ -252,8 +369,8 @@ def send_real_colab_keepalive_sync(runtime_row: dict[str, Any]) -> dict[str, Any
     return {"real": True, "ok": ok}
 
 
-def exec_on_real_colab_runtime_sync(runtime_row: dict[str, Any], shell_command: str, timeout: float = 45.0) -> str | None:
-    """Execute a real shell command directly on a live acquired Google Colab runtime via Jupyter kernel."""
+def exec_python_on_real_colab_runtime_sync(runtime_row: dict[str, Any], py_code: str, timeout: float = 35.0) -> str | None:
+    """Execute raw Python code directly on a live acquired Google Colab runtime via Jupyter kernel."""
     enc_url = runtime_row.get("encrypted_proxy_url") or ""
     enc_tok = runtime_row.get("encrypted_proxy_token") or ""
     if not enc_url or not enc_tok or runtime_row["id"].startswith("rt-"):
@@ -261,13 +378,7 @@ def exec_on_real_colab_runtime_sync(runtime_row: dict[str, Any], shell_command: 
 
     p_url = decrypt_secret(enc_url)
     p_tok = decrypt_secret(enc_tok)
-    rt = ColabRuntime(p_url, p_tok, session_name=f"devil-term-{runtime_row['id']}")
-    py_code = (
-        "import subprocess\n"
-        f"_r = subprocess.run({shell_command!r}, shell=True, capture_output=True, text=True)\n"
-        "if _r.stdout: print(_r.stdout, end='')\n"
-        "if _r.stderr: print(_r.stderr, end='')\n"
-    )
+    rt = ColabRuntime(p_url, p_tok, session_name=f"devil-py-{runtime_row['id']}")
     chunks: list[str] = []
     try:
         outputs = rt.execute_code(py_code, timeout=timeout)
@@ -284,6 +395,17 @@ def exec_on_real_colab_runtime_sync(runtime_row: dict[str, Any], shell_command: 
         except Exception:
             pass
     return "".join(chunks)
+
+
+def exec_on_real_colab_runtime_sync(runtime_row: dict[str, Any], shell_command: str, timeout: float = 45.0) -> str | None:
+    """Execute a real shell command directly on a live acquired Google Colab runtime via Jupyter kernel."""
+    py_code = (
+        "import subprocess\n"
+        f"_r = subprocess.run({shell_command!r}, shell=True, capture_output=True, text=True)\n"
+        "if _r.stdout: print(_r.stdout, end='')\n"
+        "if _r.stderr: print(_r.stderr, end='')\n"
+    )
+    return exec_python_on_real_colab_runtime_sync(runtime_row, py_code, timeout=timeout)
 
 
 def poll_real_nvidia_smi_sync(runtime_row: dict[str, Any]) -> tuple[float, float, float] | None:
@@ -309,7 +431,7 @@ def poll_real_nvidia_smi_sync(runtime_row: dict[str, Any]) -> tuple[float, float
 
 
 async def release_colab_runtime(runtime_id: str, account_id: str = "") -> bool:
-    """Safely unassign and terminate a Colab runtime (only on explicit manual stop or same-tick redundant race cleanup)."""
+    """Safely unassign and terminate a Colab runtime (only on explicit manual stop or un-saved race cleanup)."""
     if account_id and not runtime_id.startswith("rt-"):
         try:
             built = await asyncio.to_thread(build_authorized_session, account_id)
@@ -322,3 +444,14 @@ async def release_colab_runtime(runtime_id: str, account_id: str = "") -> bool:
             return False
     await asyncio.sleep(0.05)
     return True
+
+
+async def release_with_guard(runtime_id: str, account_id: str = "", timeout_sec: float = 15.0) -> bool:
+    """Detached-context guarded release so parent task cancellation never leaves a rejected/excess probe orphaned."""
+    if not runtime_id:
+        return False
+    task = asyncio.create_task(release_colab_runtime(runtime_id, account_id=account_id))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_sec)
+    except Exception:
+        return False

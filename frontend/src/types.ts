@@ -29,6 +29,19 @@ export interface GpuTier {
   description: string;
 }
 
+export interface CuBatchItem {
+  id: string;
+  account_id: string;
+  granted_cu: number;
+  remaining_cu: number;
+  granted_at: string;
+  expires_at: string;
+  note: string;
+  days_left: number;
+  is_expired: boolean;
+  expiring_soon: boolean;
+}
+
 export interface AccountItem {
   id: string;
   alias: string;
@@ -45,6 +58,12 @@ export interface AccountItem {
   has_token?: boolean;
   consecutive_failures?: number;
   active_runtimes?: Array<{ account_id: string; gpu_tier: string; cu_per_hour: number }>;
+  batch_count?: number;
+  active_batch_cu?: number;
+  expiring_soon_cu?: number;
+  earliest_expires_at?: string;
+  earliest_days_left?: number | null;
+  batches?: CuBatchItem[];
 }
 
 export interface DeployedModel {
@@ -154,6 +173,8 @@ export interface OverviewData {
     vram_cap_total_gb: number;
     proxy_count: number;
     notebook_count?: number;
+    expiring_soon_cu?: number;
+    expiring_accounts_count?: number;
   };
   chart: {
     range: '24h' | '7d' | '30d';
@@ -214,8 +235,39 @@ export interface RaceTaskItem {
   total_probes: number;
   proxy_failures: number;
   alert_acknowledged?: number;
+  min_vram_gb?: number;
   started_at: string;
   finished_at: string | null;
+}
+
+export interface RacerPresetItem {
+  id: string;
+  name: string;
+  description: string;
+  gpu_priorities: string[];
+  min_vram_gb: number;
+  account_ids: string[];
+  regions: string[];
+  poll_interval_sec: number;
+  max_rounds: number;
+  fallback_mode: 'timeout_downgrade' | 'hold_and_upgrade';
+  downgrade_after_rounds: number;
+  sticky_geo: boolean;
+  jitter_enabled: boolean;
+  concurrency: number;
+  use_proxy: boolean;
+  high_ram: boolean;
+  target_win_count: number;
+  post_win_notebook_id: string;
+}
+
+export interface OpsTemplateItem {
+  id: string;
+  title: string;
+  category: string;
+  language: 'bash' | 'python';
+  description: string;
+  code: string;
 }
 
 export interface RegionSummary {
