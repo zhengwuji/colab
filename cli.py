@@ -5,13 +5,24 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from backend.cu_batches import add_cu_batch, list_account_batches
 from backend.database import db_cursor, init_db, rows_to_dicts
 from backend.drive_manager import download_drive_file_to_local, list_account_drive_files
+from backend.local_guard import (
+    get_or_create_local_token,
+    is_token_guard_enabled,
+    local_auth_headers,
+    read_local_token,
+    rotate_local_token,
+    token_preview,
+)
 from backend.model_gateway import estimate_vram
 from backend.notebook_manager import (
     load_notebook_detail,
@@ -38,6 +49,35 @@ from backend.runtime_monitor import list_enriched_runtimes, scan_orphan_runtimes
 def _out(data: Any) -> int:
     print(json.dumps(data, ensure_ascii=False, indent=2))
     return 0
+
+
+def _local_base_url() -> str:
+    return os.environ.get("DEVIL_COLAB_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
+
+
+async def _local_http_request(
+    method: str,
+    path: str,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> Any:
+    """Call the local Devil Colab HTTP API, auto-attaching X-Devil-Token from data/.access_token when present."""
+    url = _local_base_url() + (path if path.startswith("/") else "/" + path)
+    merged_headers = local_auth_headers({"Accept": "application/json", **(headers or {})})
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.request(method.upper(), url, json=json_body, headers=merged_headers)
+    if resp.status_code >= 400:
+        detail: Any
+        try:
+            detail = resp.json()
+        except ValueError:
+            detail = resp.text
+        raise SystemExit(json.dumps({"ok": False, "status_code": resp.status_code, "error": detail}, ensure_ascii=False, indent=2))
+    ctype = resp.headers.get("content-type", "")
+    if "application/json" in ctype:
+        return resp.json()
+    return resp.text
 
 
 def _resolve_acc(sel: str) -> str:
@@ -141,6 +181,22 @@ async def _run(args: argparse.Namespace) -> int:
     if cmd == "runtime":
         if args.sub == "list":
             return _out({"runtimes": list_enriched_runtimes()})
+        if args.sub == "forwards":
+            return _out(await _local_http_request("GET", "/api/runtimes/forwards"))
+        if args.sub == "stop-forward":
+            qs = f"?remote_port={args.remote_port}" if args.remote_port else ""
+            return _out(await _local_http_request("DELETE", f"/api/runtimes/{args.runtime_id}/forward{qs}"))
+        if args.sub == "probe-ports":
+            qs = f"?ports={args.ports}" if args.ports else ""
+            return _out(await _local_http_request("GET", f"/api/runtimes/{args.runtime_id}/probe-ports{qs}", timeout=60.0))
+        if args.sub == "diagnose":
+            return _out(
+                await _local_http_request(
+                    "GET",
+                    f"/api/runtimes/{args.runtime_id}/diagnose?remote_port={args.remote_port}",
+                    timeout=60.0,
+                )
+            )
         if args.sub == "stop":
             return _out(await stop_runtime_and_cleanup(args.runtime_id, reason="CLI 释放"))
         if args.sub == "scan-orphans":
@@ -166,6 +222,30 @@ async def _run(args: argparse.Namespace) -> int:
 
     if cmd == "ledger":
         return _out(get_ledger(account_alias=args.account or ""))
+
+    if cmd == "token":
+        if args.sub == "show":
+            token = read_local_token() or get_or_create_local_token()
+            return _out(
+                {
+                    "enabled": is_token_guard_enabled(),
+                    "token_preview": token_preview(token),
+                    "token": token,
+                    "token_file": str(Path("data") / ".access_token"),
+                }
+            )
+        if args.sub == "rotate":
+            token = rotate_local_token()
+            return _out(
+                {
+                    "enabled": is_token_guard_enabled(),
+                    "token_preview": token_preview(token),
+                    "token": token,
+                    "rotated": True,
+                }
+            )
+        if args.sub == "probe":
+            return _out(await _local_http_request("GET", "/api/health"))
 
     return 1
 
@@ -219,6 +299,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt = sp.add_parser("runtime", help="在线 GPU 运行时管理与扫游离")
     sp_rt = p_rt.add_subparsers(dest="sub", required=True)
     sp_rt.add_parser("list", help="列出在线 GPU")
+    sp_rt.add_parser("forwards", help="列出全部多端口转发记录")
+    p_rt_sf = sp_rt.add_parser("stop-forward", help="停止指定运行时的端口转发（可只停一个远端端口）")
+    p_rt_sf.add_argument("runtime_id")
+    p_rt_sf.add_argument("--remote-port", type=int, default=None)
+    p_rt_pp = sp_rt.add_parser("probe-ports", help="探测容器内多个远端端口（ComfyUI/Jupyter/TensorBoard 等）")
+    p_rt_pp.add_argument("runtime_id")
+    p_rt_pp.add_argument("--ports", default="", help="逗号分隔的端口列表，留空使用默认端口组")
+    p_rt_dg = sp_rt.add_parser("diagnose", help="诊断本地端口 -> 运行时 -> 推理服务整条链路")
+    p_rt_dg.add_argument("runtime_id")
+    p_rt_dg.add_argument("--remote-port", type=int, default=8188)
     p_rt_stop = sp_rt.add_parser("stop", help="释放指定 GPU 实例")
     p_rt_stop.add_argument("runtime_id")
     p_rt_scan = sp_rt.add_parser("scan-orphans", help="扫描游离计费实例")
@@ -253,6 +343,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_led = sp.add_parser("ledger", help="算力账本审计与省钱报表")
     p_led.add_argument("--account", default="")
+
+    p_tok = sp.add_parser("token", help="本地安全锁访问令牌：查看（show）、轮换（rotate）、健康探测（probe）")
+    sp_tok = p_tok.add_subparsers(dest="sub", required=True)
+    sp_tok.add_parser("show", help="查看 data/.access_token（已脱敏预览与完整 token）")
+    sp_tok.add_parser("rotate", help="轮换 data/.access_token")
+    sp_tok.add_parser("probe", help="带自动令牌探测本地 HTTP /api/health")
     return p
 
 

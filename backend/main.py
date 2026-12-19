@@ -13,11 +13,28 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import APP_NAME, APP_VERSION, FRONTEND_DIST
 from .database import init_db
+from .backup_scheduler import run_auto_backup_if_due
+from .local_guard import LocalAccessGuardMiddleware
 from .port_forwarder import port_forwarder
 from .proxy_kernel import proxy_kernel_manager
-from .routes import accounts, ai_bridge, drive, ledger, models, notebooks, overview, proxies, race, runtimes
+from .routes import accounts, ai_bridge, drive, extras, ledger, models, notebooks, overview, proxies, race, runtimes
 from .routes.ai_bridge import sync_runtime_location_registry
 from .runtime_monitor import background_monitor_loop, sync_cloud_runtimes_and_calibrate
+
+
+AUTO_BACKUP_CHECK_INTERVAL_SEC = 30 * 60
+
+
+async def _auto_backup_loop() -> None:
+    """Lightweight periodic auto-backup scheduler; never blocks startup and never touches GPU runtimes."""
+    while True:
+        try:
+            await asyncio.to_thread(run_auto_backup_if_due)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(AUTO_BACKUP_CHECK_INTERVAL_SEC)
 
 
 @asynccontextmanager
@@ -27,10 +44,16 @@ async def lifespan(_app: FastAPI):
     # Non-blocking cloud assignment restore on startup (recovers live Colab GPUs after restart!)
     asyncio.create_task(sync_cloud_runtimes_and_calibrate())
     monitor_task = asyncio.create_task(background_monitor_loop())
+    auto_backup_task = asyncio.create_task(_auto_backup_loop())
     try:
         yield
     finally:
         monitor_task.cancel()
+        auto_backup_task.cancel()
+        try:
+            await auto_backup_task
+        except asyncio.CancelledError:
+            pass
         try:
             await monitor_task
         except asyncio.CancelledError:
@@ -54,12 +77,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(LocalAccessGuardMiddleware)
+
 app.include_router(overview.router)
 app.include_router(accounts.router)
 app.include_router(race.router)
 app.include_router(proxies.router)
 app.include_router(runtimes.router)
 app.include_router(models.router)
+app.include_router(extras.router)
 app.include_router(notebooks.router)
 app.include_router(drive.router)
 app.include_router(ledger.router)

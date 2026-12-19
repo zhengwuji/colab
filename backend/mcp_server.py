@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 # Ensure project root is on sys.path when invoked directly as `python backend/mcp_server.py`
 _ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +25,23 @@ from mcp.server.fastmcp import FastMCP  # noqa: E402
 from backend.cu_batches import add_cu_batch, list_account_batches  # noqa: E402
 from backend.database import db_cursor, init_db, rows_to_dicts  # noqa: E402
 from backend.drive_manager import download_drive_file_to_local, list_account_drive_files  # noqa: E402
+from backend.account_health import compute_health_matrix  # noqa: E402
+from backend.env_snapshot import (  # noqa: E402
+    create_env_snapshot,
+    delete_env_snapshot,
+    get_env_snapshot_path,
+    list_env_snapshots,
+    restore_env_snapshot,
+)
+from backend.local_guard import local_auth_headers  # noqa: E402
+from backend.notebook_presets import (  # noqa: E402
+    apply_preset_to_notebook,
+    delete_preset as delete_notebook_preset,
+    list_presets as list_notebook_presets,
+    notebook_queue_runner,
+    save_preset as save_notebook_preset,
+)
+from backend.port_forwarder import port_forwarder  # noqa: E402
 from backend.model_gateway import (  # noqa: E402
     deploy_recipe_to_runtime,
     estimate_vram,
@@ -78,6 +98,35 @@ mcp = FastMCP(
 
 def _dump(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+def _local_base_url() -> str:
+    return os.environ.get("DEVIL_COLAB_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
+
+
+async def _local_http_request(
+    method: str,
+    path: str,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> Any:
+    """Call the local Devil Colab HTTP API, auto-attaching X-Devil-Token from data/.access_token when present."""
+    url = _local_base_url() + (path if path.startswith("/") else "/" + path)
+    merged_headers = local_auth_headers({"Accept": "application/json", **(headers or {})})
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.request(method.upper(), url, json=json_body, headers=merged_headers)
+    if resp.status_code >= 400:
+        detail: Any
+        try:
+            detail = resp.json()
+        except ValueError:
+            detail = resp.text
+        return {"ok": False, "status_code": resp.status_code, "error": detail}
+    ctype = resp.headers.get("content-type", "")
+    if "application/json" in ctype:
+        return resp.json()
+    return resp.text
 
 
 def _resolve_account_id(selector: str) -> str:
@@ -382,6 +431,109 @@ async def colab_drive(
     if action == "download":
         return _dump(await asyncio.to_thread(download_drive_file_to_local, aid, file_id, filename))
     return _dump(await asyncio.to_thread(list_account_drive_files, aid, query))
+
+
+@mcp.tool()
+async def colab_runtime_ports(
+    action: str = "list",
+    runtime_id: str = "",
+    local_port: int = 8188,
+    remote_port: int = 8188,
+    ports: list[int] | None = None,
+) -> str:
+    """多端口转发与链路诊断。action 支持 'list' | 'forward' | 'stop_forward'（remote_port 留空停全部）| 'probe_ports' | 'diagnose'。
+    仅操作端口转发，绝不停止任何已抢到的 GPU 算力卡。"""
+    if action == "forward":
+        return _dump(await port_forwarder.start_forward(runtime_id, local_port, remote_port))
+    if action == "stop_forward":
+        return _dump(await port_forwarder.stop_forward(runtime_id, remote_port=remote_port if remote_port else None))
+    if action == "probe_ports":
+        return _dump(await port_forwarder.probe_runtime_ports(runtime_id, ports or None))
+    if action == "diagnose":
+        return _dump(await port_forwarder.diagnose_runtime_chain(runtime_id, remote_port=remote_port))
+    return _dump({"forwards": port_forwarder.list_forwards()})
+
+
+@mcp.tool()
+def colab_notebook_presets(
+    action: str = "list",
+    notebook_id: str = "",
+    preset_id: str = "",
+    name: str = "",
+    params: dict[str, Any] | None = None,
+    description: str = "",
+) -> str:
+    """Notebook #@param 参数预设 CRUD 与一键应用。action 支持 'list' | 'save' | 'delete' | 'apply'。"""
+    if action == "save":
+        return _dump(save_notebook_preset(notebook_id, name, params or {}, description=description, preset_id=preset_id or None))
+    if action == "delete":
+        return _dump(delete_notebook_preset(preset_id))
+    if action == "apply":
+        return _dump(apply_preset_to_notebook(notebook_id, preset_id))
+    return _dump({"presets": list_notebook_presets(notebook_id)})
+
+
+@mcp.tool()
+async def colab_notebook_queue(
+    action: str = "state",
+    runtime_id: str = "",
+    items: list[dict[str, Any]] | None = None,
+    job_id: str = "",
+    wait_for_completion: bool = True,
+) -> str:
+    """Notebook 串行队列：按顺序在指定 runtime 执行多个 Notebook/预设。action 支持 'state' | 'enqueue' | 'stop' | 'delete'。
+    队列固定 auto_stop_runtime=False，绝不释放已抢到的 GPU 算力卡。"""
+    if action == "enqueue":
+        job = notebook_queue_runner.enqueue_job(runtime_id, items or [], auto_zip_outputs=True, notify_on_step=True)
+        if wait_for_completion:
+            for _ in range(3600):
+                state = notebook_queue_runner.get_queue_state()
+                match = next((j for j in state.get("jobs", []) if j.get("id") == job.get("id")), None)
+                if match and match.get("status") not in {"queued", "running"}:
+                    return _dump({"job": match, "queue_state": state})
+                await asyncio.sleep(0.5)
+        return _dump({"job": job, "queue_state": notebook_queue_runner.get_queue_state()})
+    if action == "stop":
+        return _dump(notebook_queue_runner.stop_active_job())
+    if action == "delete":
+        return _dump(notebook_queue_runner.delete_job(job_id))
+    return _dump(notebook_queue_runner.get_queue_state())
+
+
+@mcp.tool()
+async def colab_env_snapshots(
+    action: str = "list",
+    runtime_id: str = "",
+    snapshot_id: str = "",
+    name: str = "",
+    target_runtime_id: str = "",
+) -> str:
+    """ComfyUI / 环境快照：创建、列举、恢复、删除。action 支持 'list' | 'create' | 'restore' | 'delete'。"""
+    if action == "create":
+        return _dump(await asyncio.to_thread(create_env_snapshot, runtime_id, name or "环境快照"))
+    if action == "restore":
+        return _dump(await asyncio.to_thread(restore_env_snapshot, snapshot_id, target_runtime_id or runtime_id))
+    if action == "delete":
+        return _dump(delete_env_snapshot(snapshot_id))
+    if action == "download_path":
+        return _dump({"snapshot_id": snapshot_id, "path": str(get_env_snapshot_path(snapshot_id))})
+    return _dump({"snapshots": list_env_snapshots()})
+
+
+@mcp.tool()
+def colab_account_health() -> str:
+    """账号健康矩阵（健康分/限流次数/24h 失败率/OAuth 剩余天数/建议）+ 24h × 区域成功率热力图。只读，不修改任何账号或运行时。"""
+    return _dump(compute_health_matrix())
+
+
+@mcp.tool()
+async def colab_local_api(
+    method: str = "GET",
+    path: str = "/api/health",
+    json_body: dict[str, Any] | None = None,
+) -> str:
+    """调用本机 HTTP API（http://127.0.0.1:8765），自动附带 data/.access_token 对应的 X-Devil-Token，开启本地安全锁后依然可用。"""
+    return _dump(await _local_http_request(method, path, json_body=json_body))
 
 
 if __name__ == "__main__":

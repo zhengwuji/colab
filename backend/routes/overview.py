@@ -8,8 +8,9 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
+from ..backup_scheduler import prune_old_backups, run_auto_backup_if_due
 from ..config import APP_NAME, APP_VERSION, GPU_TIERS
-from ..database import db_cursor, get_all_settings, rows_to_dicts, utc_now_iso
+from ..database import db_cursor, get_all_settings, get_setting, rows_to_dicts, utc_now_iso
 from ..runtime_monitor import list_enriched_runtimes
 from ..security import compute_security_health, create_encrypted_backup, list_backups, restore_encrypted_backup
 from .ai_bridge import build_ai_prompt_snippet, build_mcp_config_snippet
@@ -29,6 +30,10 @@ class BackupRequest(BaseModel):
 
 class RestoreRequest(BaseModel):
     filename: str
+
+
+class PruneBackupsRequest(BaseModel):
+    keep_last: int | None = None
 
 
 @router.get("/overview")
@@ -176,6 +181,40 @@ def api_list_backups() -> dict[str, Any]:
 @router.post("/backups")
 def api_create_backup(req: BackupRequest) -> dict[str, Any]:
     return create_encrypted_backup(note=req.note)
+
+
+@router.post("/backups/prune")
+def api_prune_backups(req: PruneBackupsRequest | None = None) -> dict[str, Any]:
+    keep_last = req.keep_last if req and req.keep_last is not None else None
+    if keep_last is None:
+        try:
+            keep_last = int(float(get_setting("auto_backup_keep_last", "10") or 10))
+        except (TypeError, ValueError):
+            keep_last = 10
+    return prune_old_backups(keep_last=keep_last)
+
+
+@router.post("/backups/auto-run")
+def api_auto_run_backup() -> dict[str, Any]:
+    """Run the due auto-backup scheduler; when it is not due (or disabled), force one backup + prune."""
+    due_result = run_auto_backup_if_due()
+    if due_result.get("ran"):
+        return {**due_result, "forced": False}
+    try:
+        keep_last = max(1, int(float(get_setting("auto_backup_keep_last", "10") or 10)))
+    except (TypeError, ValueError):
+        keep_last = 10
+    backup = create_encrypted_backup(note="手动触发自动备份")
+    pruned = prune_old_backups(keep_last=keep_last)
+    return {
+        "enabled": due_result.get("enabled"),
+        "due": True,
+        "ran": True,
+        "forced": True,
+        "reason": due_result.get("reason", "not_due"),
+        "backup": backup,
+        "pruned": pruned,
+    }
 
 
 @router.post("/backups/restore")

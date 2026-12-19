@@ -224,8 +224,46 @@ async def api_start_forward(runtime_id: str, req: PortForwardRequest) -> dict[st
 
 
 @router.delete("/{runtime_id}/forward")
-async def api_stop_forward(runtime_id: str) -> dict[str, Any]:
-    return await port_forwarder.stop_forward(runtime_id)
+async def api_stop_forward(runtime_id: str, remote_port: int | None = Query(default=None)) -> dict[str, Any]:
+    try:
+        return await port_forwarder.stop_forward(runtime_id, remote_port=remote_port)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{runtime_id}/probe-ports")
+async def api_probe_runtime_ports(runtime_id: str, ports: str = Query(default="")) -> dict[str, Any]:
+    port_list: list[int] | None = None
+    if ports.strip():
+        port_list = []
+        for part in ports.replace("，", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                value = int(part)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"端口列表格式无效：{part}") from exc
+            if value < 1 or value > 65535:
+                raise HTTPException(status_code=400, detail=f"端口超出范围：{value}")
+            if value not in port_list:
+                port_list.append(value)
+    try:
+        return await port_forwarder.probe_runtime_ports(runtime_id, port_list)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{runtime_id}/diagnose")
+async def api_diagnose_runtime_chain(runtime_id: str, remote_port: int = Query(default=8188, ge=1, le=65535)) -> dict[str, Any]:
+    try:
+        return await port_forwarder.diagnose_runtime_chain(runtime_id, remote_port=remote_port)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/scan-orphans")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -26,6 +27,10 @@ class ImportSubscriptionRequest(BaseModel):
     url: str = ""
     content: str = ""
     format: str = "clash"
+
+
+class KernelDownloadRequest(BaseModel):
+    proxy_url: str = ""
 
 
 class PreflightRequest(BaseModel):
@@ -115,5 +120,6 @@ def stop_proxy_kernel() -> dict[str, Any]:
 
 
 @router.post("/kernel/download")
-async def download_proxy_kernel() -> dict[str, Any]:
-    return await __import__("asyncio").to_thread(proxy_kernel_manager.download_official_binary)
+async def download_proxy_kernel(req: KernelDownloadRequest | None = None) -> dict[str, Any]:
+    proxy_url = (req.proxy_url if req else "") or ""
+    return await asyncio.to_thread(proxy_kernel_manager.download_official_binary, proxy_url=proxy_url)
