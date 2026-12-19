@@ -15,5 +15,6 @@ export default defineConfig({
     target: 'esnext',
     outDir: 'dist',
     emptyOutDir: true,
+    chunkSizeWarningLimit: 800,
   },
 })

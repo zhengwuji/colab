@@ -21,7 +21,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch, formatTimeShort } from '../api';
-import type { AccountItem, PageKey } from '../types';
+import type { AccountItem, PageKey, RuntimeItem } from '../types';
+import NotebookPresetsQueuePanel, {
+  type CurrentNotebookParam,
+} from '../components/notebooks/NotebookPresetsQueuePanel';
 
 interface NotebookParam {
   name: string;
@@ -109,6 +112,7 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
   const [selectedId, setSelectedId] = useState<string>('');
   const [detail, setDetail] = useState<NotebookDetail | null>(null);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
+  const [runtimes, setRuntimes] = useState<RuntimeItem[]>([]);
 
   // Import state
   const [localPath, setLocalPath] = useState('');
@@ -148,13 +152,15 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
 
   const loadBase = useCallback(async () => {
     try {
-      const [nbRes, accRes] = await Promise.all([
+      const [nbRes, accRes, rtRes] = await Promise.all([
         apiFetch<{ notebooks: NotebookSummary[]; running: boolean }>('/api/notebooks'),
         apiFetch<{ accounts: AccountItem[] }>('/api/accounts'),
+        apiFetch<{ runtimes: RuntimeItem[] }>('/api/runtimes'),
       ]);
       setList(nbRes.notebooks);
       setRunning(nbRes.running);
       setAccounts(accRes.accounts);
+      setRuntimes(rtRes.runtimes || []);
 
       if (!driveAccId && accRes.accounts.length > 0) {
         const oauthAcc = accRes.accounts.find((a) => a.has_token) || accRes.accounts[0];
@@ -439,6 +445,18 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
   const totalTracked = trackedEntries.length;
   const progressPct = totalTracked > 0 ? Math.round((doneCount / totalTracked) * 100) : 0;
 
+  const currentNotebookParams: CurrentNotebookParam[] = detail
+    ? detail.cells
+        .filter((c) => c.cell_type === 'code')
+        .flatMap((c) =>
+          c.params.map((p) => ({
+            cell_index: c.index,
+            name: p.name,
+            value: paramDraft[`${c.index}::${p.name}`] ?? p.value,
+          }))
+        )
+    : [];
+
   return (
     <div className="space-y-5">
       {/* Top Import Strip */}
@@ -496,6 +514,20 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
           </button>
         </form>
       </div>
+
+      {/* 当前剧本 #@param 预设 + 跨剧本串行队列（全程保活不自动停卡） */}
+      <NotebookPresetsQueuePanel
+        notebookId={detail?.id || ''}
+        currentParams={currentNotebookParams}
+        notebooks={list}
+        runtimes={runtimes}
+        initialRuntimeId={boundRuntimeId}
+        onToast={onToast}
+        onApplied={async () => {
+          if (selectedId) await loadDetail(selectedId);
+        }}
+        refreshKey={`${selectedId}-${boundRuntimeId}`}
+      />
 
       {/* Main Split: Library + Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">

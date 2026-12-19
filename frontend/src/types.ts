@@ -329,3 +329,200 @@ export interface GatewayKey {
   enabled: number;
   created_at: string;
 }
+
+/** 多端口转发列表项 */
+export interface PortForwardItem {
+  runtime_id: string;
+  local_port: number;
+  remote_port: number;
+  local_url: string;
+  mode?: string;
+  websocket_ready?: boolean;
+  ws_ready?: boolean;
+}
+
+/** 常用端口探活结果 */
+export interface PortProbeItem {
+  port: number;
+  service?: string;
+  reachable?: boolean;
+  status_code?: number | null;
+  latency_ms?: number | null;
+  detail?: string;
+}
+
+/** 链路体检单跳结果（兼容 hop / step / name 字段） */
+export interface DiagnoseHopItem {
+  name?: string;
+  hop?: string;
+  step?: string;
+  ok?: boolean;
+  reachable?: boolean;
+  latency_ms?: number | null;
+  detail?: string;
+  port?: number;
+  service?: string;
+  status_code?: number | null;
+}
+
+/** 环境快照条目 */
+export interface EnvSnapshotItem {
+  id: string;
+  name?: string;
+  runtime_id?: string;
+  source_runtime_id?: string;
+  snapshot_type?: string;
+  kind?: string;
+  mode?: string;
+  size_bytes?: number;
+  file_count?: number;
+  created_at?: string;
+  updated_at?: string;
+  account_alias?: string;
+  gpu_tier?: string;
+  runtime_label?: string;
+  source_label?: string;
+  include_paths?: string[] | string;
+}
+
+/** Notebook 参数预设 */
+export interface NotebookPresetItem {
+  id: string;
+  notebook_id?: string;
+  name: string;
+  description?: string;
+  params?: unknown;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type NotebookQueueStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'stopped'
+  | 'skipped';
+
+/** 串行队列步骤执行结果 */
+export interface NotebookQueueStepResult {
+  index?: number;
+  notebook_id?: string;
+  name?: string;
+  preset_id?: string | null;
+  status?: NotebookQueueStatus | string;
+  error?: string;
+  started_at?: string;
+  finished_at?: string;
+  elapsed_sec?: number;
+  run_id?: string;
+  run_status?: string;
+  preset_applied?: boolean;
+  preset_changed_count?: number;
+  missing_params?: string[];
+  output_zip?: {
+    packed?: boolean;
+    filename?: string;
+    file_count?: number;
+    size_bytes?: number;
+    local_path?: string;
+    download_url?: string;
+  };
+  output_zip_error?: string;
+  notification?: unknown;
+  notification_error?: string;
+}
+
+export interface NotebookQueueDraftItem {
+  notebook_id: string;
+  preset_id?: string;
+  name?: string;
+}
+
+/** 串行队列任务 */
+export interface NotebookQueueJob {
+  id: string;
+  runtime_id?: string;
+  status?: NotebookQueueStatus | string;
+  items?: NotebookQueueDraftItem[];
+  results?: NotebookQueueStepResult[];
+  current_index?: number;
+  auto_zip_outputs?: boolean;
+  notify_on_step?: boolean;
+  error?: string;
+  created_at?: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at?: string;
+}
+
+/** 账号健康度行 */
+export interface AccountHealthRow {
+  id?: string;
+  account_id?: string;
+  alias?: string;
+  account_alias?: string;
+  email?: string;
+  status?: string;
+  health_score?: number;
+  risk_level?: string;
+  rate_limit_count_24h?: number;
+  fail_count_24h?: number;
+  consecutive_failures?: number;
+  cooldown_remaining_sec?: number;
+  cooldown_until?: string;
+  oauth_days_remaining?: number | null;
+  cu_balance?: number;
+  active_runtime_count?: number;
+  earliest_batch_expiry_days?: number | null;
+  suggestions?: string[] | string;
+}
+
+/** 出卡热力图单元格 */
+export interface AccountHeatmapCell {
+  hour?: number;
+  hour_utc?: number;
+  region?: string;
+  region_code?: string;
+  region_name?: string;
+  attempts?: number;
+  hits?: number;
+  hit_rate?: number;
+  hit_rate_pct?: number;
+  gpu_tier?: string;
+}
+
+export interface AccountHealthHeatmapData {
+  generated_at?: string;
+  accounts?: AccountHealthRow[] | Record<string, AccountHealthRow>;
+  heatmap?: {
+    hours?: number[];
+    hours_utc?: number[];
+    regions?: Array<string | {
+      code?: string;
+      region?: string;
+      region_code?: string;
+      name?: string;
+      region_name?: string;
+    }>;
+    region_codes?: string[];
+    region_names?: Record<string, string>;
+    matrix?: number[][];
+    heatmap?: number[][];
+    hit_rate_matrix?: number[][];
+    attempts_matrix?: number[][];
+    sample_matrix?: number[][];
+    hits_matrix?: number[][];
+    cells?: AccountHeatmapCell[];
+    total_attempts?: number;
+    total_hits?: number;
+    overall_hit_rate?: number;
+    top5?: AccountHeatmapCell[];
+    recommendations?: AccountHeatmapCell[];
+  };
+  top_slots?: AccountHeatmapCell[];
+  summary?: Record<string, unknown>;
+  global?: Record<string, unknown>;
+  risk_counts?: Record<string, number>;
+}
