@@ -111,10 +111,15 @@ export const DrivePage: React.FC<DrivePageProps> = ({ onToast }) => {
   }, [loadAccounts]);
 
   useEffect(() => {
-    if (accountId) {
-      loadDrive(accountId, '');
+    if (!accountId) return;
+    const targetAcc = accounts.find((a) => a.id === accountId);
+    if (targetAcc && !targetAcc.has_token) {
+      setData(null);
+      setErrorMsg('当前账号尚未完成真实 Google OAuth 授权，请先在「账号与算力池」一键授权后再浏览云端网盘。');
+      return;
     }
-  }, [accountId, loadDrive]);
+    loadDrive(accountId, '');
+  }, [accountId, accounts, loadDrive]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();

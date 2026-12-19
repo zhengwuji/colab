@@ -276,17 +276,23 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialMod
       });
       if (streamError) onToast(streamError, 'err');
     } catch (err) {
+      const errMsg = (err as Error).message || '请求失败';
       if (streamedContent) {
         updateAssistant({
           content: streamedContent,
-          meta: `流式连接中断：${(err as Error).message}`,
+          meta: `流式连接中断：${errMsg}`,
           gatewayMode: currentMode,
           fallbackReason: currentFallbackReason,
         });
       } else {
-        setChatHistory((prev) => prev.filter((m) => m.id !== assistantId));
+        updateAssistant({
+          content: `❌ 请求失败：${errMsg}`,
+          meta: '鉴权或网关调用错误',
+          gatewayMode: currentMode,
+          fallbackReason: errMsg,
+        });
       }
-      onToast((err as Error).message, 'err');
+      onToast(errMsg, 'err');
     } finally {
       setChatBusy(false);
     }

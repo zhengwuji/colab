@@ -78,7 +78,8 @@ def _sanitize_account(a: dict[str, Any]) -> dict[str, Any]:
     out = dict(a)
     tok = out.pop("encrypted_token", "") or ""
     out["token_encrypted"] = tok.startswith("enc:v1:")
-    out["has_token"] = bool(tok)
+    out["has_token"] = bool(tok) and tok != "enc:v1:seeded_demo_token"
+    out["is_demo_token"] = tok == "enc:v1:seeded_demo_token"
     return out
 
 

@@ -836,8 +836,8 @@ export function AccountHealthHeatmap({ onToast, refreshKey }: AccountHealthHeatm
           </div>
         ) : (
           <>
-            <div className="max-h-[540px] overflow-auto rounded-lg border border-[var(--border-subtle)]">
-              <table className="min-w-max border-separate border-spacing-0 text-[11px]">
+            <div className="overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
+              <table className="w-full min-w-max border-separate border-spacing-0 text-[11px]">
                 <thead>
                   <tr>
                     <th className="sticky left-0 top-0 z-20 border-b border-r border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-2 text-left font-medium text-[var(--text-muted)]">
@@ -894,6 +894,7 @@ export function AccountHealthHeatmap({ onToast, refreshKey }: AccountHealthHeatm
               <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-rose-500/25" />&lt;10%</span>
               <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-amber-500/40" />10%–45%</span>
               <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-emerald-500/45" />45%–65%</span>
+              <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-emerald-500/65" />65%–80%</span>
               <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-emerald-600/80" />≥80%</span>
               <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm ring-2 ring-sky-500" />Top5 推荐</span>
             </div>

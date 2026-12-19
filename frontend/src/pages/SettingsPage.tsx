@@ -729,7 +729,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onRefreshGlobal, onT
               <span className="font-medium block" style={{ color: 'var(--text-primary)' }}>
                 模型网关要求 API Key
               </span>
-              <span style={{ color: 'var(--text-muted)' }}>开启后客户端调用 /api/model-gateway 必须携带有效 API Key。</span>
+              <span style={{ color: 'var(--text-muted)' }}>开启后客户端调用 /v1/chat/completions 等统一网关接口必须携带有效 API Key。</span>
             </span>
           </label>
         </div>

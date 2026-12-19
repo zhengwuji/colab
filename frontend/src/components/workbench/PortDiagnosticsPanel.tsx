@@ -62,8 +62,16 @@ function parsePort(raw: string): number | null {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
 }
 
+const HOP_LABELS: Record<string, string> = {
+  local_mihomo: '本地代理 (mihomo)',
+  google_api: 'Google Colab API',
+  colab_proxy_url: 'Colab 代理 URL',
+  remote_port: '远端服务端口',
+};
+
 function hopName(hop: DiagnoseHopItem, index: number): string {
-  return hop.name || hop.hop || hop.step || `第 ${index + 1} 跳`;
+  const raw = hop.name || hop.hop || hop.step || '';
+  return HOP_LABELS[raw] || raw || `第 ${index + 1} 跳`;
 }
 
 /** 后端不同版本可能返回 ok 或 reachable；返回 tri-state：true 通过 / false 失败 / null 未知 */
@@ -601,7 +609,7 @@ export default function PortDiagnosticsPanel({
           </div>
         </div>
         <p className="text-[11px] text-[var(--text-muted)]">
-          依次检查：算力卡在运行 → 远程端口有服务监听 → 本地转发可用 → 本机访问，逐跳指出卡在哪一环。
+          依次检查：本地代理 (mihomo) → Google Colab API → Colab 代理 URL → 远端服务端口，逐跳指出卡在哪一环。
         </p>
         {diagnoseError && (
           <div className="text-xs text-red-500 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
