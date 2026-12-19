@@ -394,3 +394,433 @@ def test_full_platform_workflow(tmp_path: Path):
             json={"name": "SingBox测试", "content": _json.dumps({"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "hysteria2", "tag": "JP-Tokyo-01", "server": "1.2.3.4", "server_port": 443}]})},
         )
         assert json_sub.status_code == 200 and json_sub.json()["imported_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 regression tests: gateway auth, multi-port forwarding, notebook
+# presets + serial queue, env snapshots, account health matrix, local access
+# guard (Host + token), backup prune and manual alert check.
+# ---------------------------------------------------------------------------
+
+from backend.database import db_cursor  # noqa: E402
+
+
+def _first_running_runtime(client: TestClient) -> str:
+    runtimes = client.get("/api/runtimes").json().get("runtimes", [])
+    assert runtimes, "demo seed 需要至少一个运行中的 runtime"
+    return runtimes[0]["id"]
+
+
+def _free_local_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_unified_gateway_api_key_auth_and_sse():
+    with TestClient(app) as client:
+        models = client.get("/api/models").json()["models"]
+        assert any(m.get("category") == "chat" and m.get("status") == "running" for m in models)
+
+        create = client.post(
+            "/api/gateway/keys",
+            json={"name": "pytest-gateway-key", "rate_limit_rpm": 120, "monthly_quota_tokens": 500000},
+        )
+        assert create.status_code == 200
+        key_obj = create.json()["key"]
+        key_id, key_secret = key_obj["id"], key_obj["api_key"]
+        assert key_secret.startswith("sk-devil-colab-")
+        hdr = {"Authorization": f"Bearer {key_secret}"}
+        body_payload = {"messages": [{"role": "user", "content": "hi"}]}
+
+        try:
+            assert client.patch("/api/settings", json={"updates": {"gateway_require_api_key": "true"}}).status_code == 200
+
+            # 1) missing key -> 401, wrong key -> 401
+            assert client.post("/v1/chat/completions", json=body_payload).status_code == 401
+            wrong = client.post(
+                "/v1/chat/completions",
+                json=body_payload,
+                headers={"Authorization": "Bearer sk-devil-colab-wrong-key"},
+            )
+            assert wrong.status_code == 401
+            # gateway auth never blocks the health endpoint
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/v1/models", headers=hdr).status_code == 200
+
+            # 2) disabled key -> 403
+            with db_cursor() as cur:
+                cur.execute("UPDATE gateway_keys SET enabled = 0 WHERE id = ?", (key_id,))
+            r = client.post("/v1/chat/completions", json=body_payload, headers=hdr)
+            assert r.status_code == 403
+            with db_cursor() as cur:
+                cur.execute("UPDATE gateway_keys SET enabled = 1 WHERE id = ?", (key_id,))
+
+            # 3) monthly quota exhausted -> 429
+            with db_cursor() as cur:
+                cur.execute("UPDATE gateway_keys SET used_tokens = monthly_quota_tokens WHERE id = ?", (key_id,))
+            r = client.post("/v1/chat/completions", json=body_payload, headers=hdr)
+            assert r.status_code == 429
+            with db_cursor() as cur:
+                cur.execute("UPDATE gateway_keys SET used_tokens = 0 WHERE id = ?", (key_id,))
+
+            # 4) SSE streaming (demo runtime falls back to local_fallback with data: [DONE])
+            with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                headers={**hdr, "Content-Type": "application/json"},
+                json={"messages": [{"role": "user", "content": "hello gateway"}], "stream": True},
+            ) as resp:
+                assert resp.status_code == 200
+                assert resp.headers.get("x-devil-gateway-mode") == "local_fallback"
+                assert "text/event-stream" in resp.headers.get("content-type", "")
+                sse_body = "".join(resp.iter_text())
+            assert "chat.completion.chunk" in sse_body
+            assert "data: [DONE]" in sse_body
+
+            # 5) RPM limit -> 429 inside the 60s sliding window
+            rpm_key = client.post(
+                "/api/gateway/keys",
+                json={"name": "pytest-rpm-key", "rate_limit_rpm": 2, "monthly_quota_tokens": 500000},
+            ).json()["key"]
+            rpm_hdr = {"Authorization": f"Bearer {rpm_key['api_key']}"}
+            assert client.get("/v1/models", headers=rpm_hdr).status_code == 200
+            assert client.get("/v1/models", headers=rpm_hdr).status_code == 200
+            assert client.get("/v1/models", headers=rpm_hdr).status_code == 429
+            client.delete(f"/api/gateway/keys/{rpm_key['id']}")
+        finally:
+            client.patch("/api/settings", json={"updates": {"gateway_require_api_key": "false"}})
+            client.delete(f"/api/gateway/keys/{key_id}")
+
+        # With auth off again, requests without any key still work
+        assert client.post("/v1/chat/completions", json=body_payload).status_code == 200
+
+
+def test_multi_port_forward_and_diagnostics():
+    with TestClient(app) as client:
+        rt_id = _first_running_runtime(client)
+        p1, p2 = _free_local_port(), _free_local_port()
+        try:
+            r1 = client.post(f"/api/runtimes/{rt_id}/forward", json={"local_port": p1, "remote_port": 8188})
+            r2 = client.post(f"/api/runtimes/{rt_id}/forward", json={"local_port": p2, "remote_port": 8189})
+            assert r1.status_code == 200, r1.text
+            assert r2.status_code == 200, r2.text
+
+            forwards = client.get("/api/runtimes/forwards").json()["forwards"]
+            mine = [f for f in forwards if f["runtime_id"] == rt_id]
+            by_remote = {int(f["remote_port"]): f for f in mine}
+            assert 8188 in by_remote and 8189 in by_remote
+            for f in (by_remote[8188], by_remote[8189]):
+                for field in ("runtime_id", "local_port", "remote_port", "local_url", "mode", "websocket_ready"):
+                    assert field in f, f"forwards 缺字段 {field}"
+                assert str(f["local_url"]).startswith("http://127.0.0.1:")
+                assert f["websocket_ready"] is True
+            assert by_remote[8188]["local_port"] == p1 and by_remote[8189]["local_port"] == p2
+
+            # stop only one remote port; the other forward must stay alive
+            stopped = client.delete(f"/api/runtimes/{rt_id}/forward", params={"remote_port": 8188})
+            assert stopped.status_code == 200, stopped.text
+            sj = stopped.json()
+            assert sj["stopped"] is True and int(sj["remote_port"]) == 8188
+            remaining = [f for f in client.get("/api/runtimes/forwards").json()["forwards"] if f["runtime_id"] == rt_id]
+            remaining_remotes = {int(f["remote_port"]) for f in remaining}
+            assert 8188 not in remaining_remotes and 8189 in remaining_remotes
+
+            # probe-ports (demo runtime -> local_preview with per-port results)
+            probe = client.get(f"/api/runtimes/{rt_id}/probe-ports", params={"ports": "8188,8189"})
+            assert probe.status_code == 200, probe.text
+            pj = probe.json()
+            assert pj["runtime_id"] == rt_id
+            assert pj["mode"] in {"local_preview", "real_colab_proxy"}
+            assert [int(item["port"]) for item in pj["ports"]] == [8188, 8189]
+            assert len(pj["results"]) == 2
+            assert client.get(f"/api/runtimes/{rt_id}/probe-ports", params={"ports": "0,99999"}).status_code == 400
+            assert client.get("/api/runtimes/no-such-runtime/probe-ports").status_code == 404
+
+            # diagnose chain (4 hops reported; demo cards short-circuit before any network probe)
+            diag = client.get(f"/api/runtimes/{rt_id}/diagnose", params={"remote_port": 8188})
+            assert diag.status_code == 200, diag.text
+            dj = diag.json()
+            assert dj["runtime_id"] == rt_id and int(dj["remote_port"]) == 8188
+            assert isinstance(dj["hops"], list) and len(dj["hops"]) == 4
+            assert [h["hop"] for h in dj["hops"]] == ["local_mihomo", "google_api", "colab_proxy_url", "remote_port"]
+            assert isinstance(dj["overall_ok"], bool)
+        finally:
+            # legacy no-arg stop-all behavior still works
+            client.delete(f"/api/runtimes/{rt_id}/forward")
+        left = [f for f in client.get("/api/runtimes/forwards").json()["forwards"] if f["runtime_id"] == rt_id]
+        assert left == []
+
+
+def test_notebook_presets_and_serial_queue():
+    import json as _json
+
+    with TestClient(app) as client:
+        rt_id = _first_running_runtime(client)
+        nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "metadata": {},
+                    "source": [
+                        "#@title pytest 预设队列\n",
+                        "MSG = 'base-value' #@param {type:'string'}\n",
+                        "print('MSG=', MSG)\n",
+                    ],
+                }
+            ],
+        }
+        up = client.post(
+            "/api/notebooks/import-upload",
+            files={"file": ("preset_queue_test.ipynb", _json.dumps(nb).encode("utf-8"), "application/x-ipynb+json")},
+        )
+        assert up.status_code == 200
+        nb_id = up.json()["notebook"]["id"]
+        preset_id = ""
+        job_id = ""
+        try:
+            # create preset
+            pr = client.post(
+                f"/api/notebooks/{nb_id}/presets",
+                json={"name": "高清预设", "description": "pytest", "params": {"MSG": "preset-value-42"}},
+            )
+            assert pr.status_code == 200, pr.text
+            preset_id = pr.json()["preset"]["id"]
+            # list
+            lst = client.get(f"/api/notebooks/{nb_id}/presets").json()
+            assert any(p["id"] == preset_id for p in lst["presets"]) and lst["total"] >= 1
+            # update in place
+            pr2 = client.post(
+                f"/api/notebooks/{nb_id}/presets",
+                json={"preset_id": preset_id, "name": "高清预设v2", "description": "pytest-2", "params": {"MSG": "preset-value-77"}},
+            )
+            assert pr2.status_code == 200 and pr2.json()["preset"]["name"] == "高清预设v2"
+            # apply to managed copy
+            ap = client.post(f"/api/notebooks/{nb_id}/presets/{preset_id}/apply")
+            assert ap.status_code == 200, ap.text
+            aj = ap.json()
+            assert aj["applied"] is True and "MSG" in aj["applied_params"]
+            detail = client.get(f"/api/notebooks/{nb_id}").json()["notebook"]
+            params = [p for cell in detail["cells"] for p in (cell.get("params") or [])]
+            msg_param = next(p for p in params if p["name"] == "MSG")
+            assert str(msg_param.get("value")) == "preset-value-77"
+
+            # serial queue with 2 steps on a demo runtime (auto_stop_runtime stays False)
+            q = client.post(
+                "/api/notebooks/queue",
+                json={
+                    "runtime_id": rt_id,
+                    "items": [
+                        {"notebook_id": nb_id, "preset_id": preset_id, "name": "step-1"},
+                        {"notebook_id": nb_id, "name": "step-2"},
+                    ],
+                    "auto_zip_outputs": False,
+                    "notify_on_step": False,
+                },
+            )
+            assert q.status_code == 200, q.text
+            job = q.json().get("job") or q.json()
+            job_id = job["id"]
+            final = None
+            for _ in range(120):
+                state = client.get("/api/notebooks/queue").json()["queue"]
+                final = next((j for j in state["jobs"] if j["id"] == job_id), None)
+                if final and final["status"] not in {"queued", "running"}:
+                    break
+                time.sleep(0.25)
+            assert final is not None and final["status"] == "completed", final
+            results = final["results"]
+            assert [r["index"] for r in results] == [0, 1]
+            assert all(r["status"] == "completed" for r in results)
+            assert results[0].get("preset_applied") is True
+            assert results[0].get("exec_mode") == "dry_run"
+            assert results[1].get("exec_mode") == "dry_run"
+            # 保活铁律：队列结束后算力卡仍在运行
+            rts = client.get("/api/runtimes").json()["runtimes"]
+            assert any(rt["id"] == rt_id and rt["status"] == "running" for rt in rts)
+
+            # delete preset (and 404 on repeat)
+            dele = client.delete(f"/api/notebooks/presets/{preset_id}")
+            assert dele.status_code == 200 and dele.json()["deleted"] is True
+            assert client.delete(f"/api/notebooks/presets/{preset_id}").status_code == 404
+        finally:
+            if preset_id:
+                client.delete(f"/api/notebooks/presets/{preset_id}")
+            if job_id:
+                client.delete(f"/api/notebooks/queue/{job_id}")
+            client.delete(f"/api/notebooks/{nb_id}")
+
+
+def test_env_snapshot_lifecycle():
+    with TestClient(app) as client:
+        rt_id = _first_running_runtime(client)
+        client.post(
+            f"/api/runtimes/{rt_id}/files",
+            json={"path": "/workspace/snapshot_me.txt", "content": "snapshot-data", "is_dir": False},
+        )
+        snap = client.post(f"/api/runtimes/{rt_id}/env-snapshots", json={"name": "pytest 环境快照"})
+        assert snap.status_code == 200, snap.text
+        sj = snap.json()
+        snap_id = (sj.get("snapshot") or sj)["id"]
+        assert (sj.get("snapshot") or sj)["file_exists"] is True
+
+        listed = client.get("/api/env-snapshots")
+        assert listed.status_code == 200
+        assert any(s["id"] == snap_id for s in listed.json()["snapshots"])
+
+        restore = client.post(f"/api/env-snapshots/{snap_id}/restore", json={"target_runtime_id": rt_id})
+        assert restore.status_code == 200, restore.text
+        rj = restore.json()
+        assert rj["restored"] is True and rj["files_restored"] >= 1
+
+        dl = client.get(f"/api/env-snapshots/{snap_id}/download")
+        assert dl.status_code == 200 and dl.content[:2] == b"PK"
+
+        dele = client.delete(f"/api/env-snapshots/{snap_id}")
+        assert dele.status_code == 200 and dele.json()["deleted"] is True
+        assert all(s["id"] != snap_id for s in client.get("/api/env-snapshots").json()["snapshots"])
+        assert client.get(f"/api/env-snapshots/{snap_id}/download").status_code == 404
+
+
+def test_account_health_matrix_and_heatmap():
+    with TestClient(app) as client:
+        r = client.get("/api/accounts/health-matrix")
+        assert r.status_code == 200
+        data = r.json()
+        accounts = data["accounts"]
+        assert isinstance(accounts, list) and len(accounts) >= 1
+        for acc in accounts:
+            assert "health_score" in acc and "risk_level" in acc
+            assert acc["risk_level"] in {"healthy", "warn", "critical", "unknown"}
+        hm = data["heatmap"]
+        assert hm["hours"] == list(range(24)) and len(hm["hours_utc"]) == 24
+        assert len(hm["regions"]) >= 1
+        assert len(hm["matrix"]) == 24
+        assert all(len(row) == len(hm["regions"]) for row in hm["matrix"])
+        assert len(hm["cells"]) == 24 * len(hm["regions"])
+        assert isinstance(hm["top5"], list) and len(hm["top5"]) <= 5
+        for region in hm["regions"]:
+            assert len(hm["rates_by_region"][region]) == 24
+        summary = data["summary"]
+        assert summary["total_accounts"] == len(accounts)
+        assert summary["risk_counts"] == data["risk_counts"]
+        assert 0 <= float(summary["average_health_score"]) <= 100
+
+
+def test_local_guard_host_whitelist_and_token_switch():
+    from backend.local_guard import local_auth_headers, read_local_token
+
+    with TestClient(app) as client:
+        # 1) Host allow-list: illegal Host header is rejected before routing
+        assert client.get("/api/overview", headers={"Host": "evil.example.com"}).status_code == 403
+        assert client.get("/api/health").status_code == 200  # health is never blocked
+        try:
+            assert client.patch("/api/settings", json={"updates": {"allowed_hosts": "console.local"}}).status_code == 200
+            assert client.get("/api/overview", headers={"Host": "console.local"}).status_code == 200
+            assert client.get("/api/overview", headers={"Host": "evil.example.com"}).status_code == 403
+        finally:
+            client.patch("/api/settings", json={"updates": {"allowed_hosts": ""}})
+
+        # 2) Token switch
+        tok = client.get("/api/settings/security-token").json()["token"]
+        assert len(tok) == 64
+        current_tok = tok
+        try:
+            assert client.patch("/api/settings", json={"updates": {"local_access_token_enabled": "true"}}).status_code == 200
+            assert client.get("/api/overview").status_code == 401
+            assert client.get("/api/overview", headers={"X-Devil-Token": tok}).status_code == 200
+            assert client.get("/api/overview", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
+            assert client.get("/api/overview", params={"token": tok}).status_code == 200
+            assert client.get("/api/overview", headers={"Cookie": f"devil_token={tok}"}).status_code == 200
+            assert client.get("/api/health").status_code == 200  # always exempt from token
+            assert client.get("/api/accounts/oauth/callback").status_code != 401  # callback also exempt
+
+            # rotate token
+            rot = client.post("/api/settings/security-token/rotate", headers={"X-Devil-Token": tok})
+            assert rot.status_code == 200, rot.text
+            new_tok = rot.json()["token"]
+            assert new_tok != tok and len(new_tok) == 64 and rot.json()["rotated"] is True
+            current_tok = new_tok
+            assert client.get("/api/overview", headers={"X-Devil-Token": tok}).status_code == 401
+            assert client.get("/api/overview", headers={"X-Devil-Token": new_tok}).status_code == 200
+
+            # CLI / MCP helper auto-attaches X-Devil-Token from data/.access_token
+            assert read_local_token() == new_tok
+            auto_headers = local_auth_headers({})
+            assert auto_headers.get("X-Devil-Token") == new_tok
+            explicit = local_auth_headers({"x-devil-token": "caller-supplied"})
+            assert explicit["x-devil-token"] == "caller-supplied" and "X-Devil-Token" not in explicit
+        finally:
+            client.patch(
+                "/api/settings",
+                json={"updates": {"local_access_token_enabled": "false"}},
+                headers={"X-Devil-Token": current_tok},
+            )
+        assert client.get("/api/overview").status_code == 200
+
+
+def test_backup_prune_and_manual_alert_check():
+    with TestClient(app) as client:
+        client.patch(
+            "/api/settings",
+            json={"updates": {"desktop_notify_enabled": "false", "webhook_url": "", "auto_backup_enabled": "false"}},
+        )
+        try:
+            created = []
+            for i in range(3):
+                res = client.post("/api/backups", json={"note": f"pytest-backup-{i}"})
+                assert res.status_code == 200, res.text
+                created.append(res.json()["filename"])
+                if i < 2:
+                    time.sleep(1.05)
+            assert len(set(created)) == 3
+
+            prune = client.post("/api/backups/prune", json={"keep_last": 1})
+            assert prune.status_code == 200, prune.text
+            pj = prune.json()
+            assert pj["keep_last"] == 1 and pj["kept_count"] == 1
+            assert pj["deleted_count"] >= 2 and pj["failed"] == []
+            assert set(pj["kept"]).issubset(set(created))
+            assert len(client.get("/api/backups").json()["backups"]) == 1
+
+            # auto-run when scheduler disabled still forces one backup + prune
+            time.sleep(1.05)
+            auto = client.post("/api/backups/auto-run")
+            assert auto.status_code == 200, auto.text
+            aj = auto.json()
+            assert aj["ran"] is True and aj["forced"] is True
+            assert aj["backup"]["filename"]
+            names = {b["filename"] for b in client.get("/api/backups").json()["backups"]}
+            assert aj["backup"]["filename"] in names
+
+            # prune without body uses auto_backup_keep_last setting
+            prune_default = client.post("/api/backups/prune")
+            assert prune_default.status_code == 200 and prune_default.json()["keep_last"] == 10
+
+            # manual alert check: force low-CU alerts and confirm dedupe + no runtime stop
+            client.patch("/api/settings", json={"updates": {"alert_low_cu_threshold": "99999", "alert_expiry_days": "3", "alert_low_ttl_hours": "2.0"}})
+            first = client.post("/api/settings/check-alerts")
+            assert first.status_code == 200, first.text
+            fj = first.json()
+            assert isinstance(fj["alerts"], list) and fj["alert_count"] >= 1
+            kinds = {a["kind"] for a in fj["alerts"]}
+            assert "low_cu" in kinds
+            for alert in fj["alerts"]:
+                msg = alert["message"]
+                assert ("不会自动停卡" in msg) or ("绝不自动释放" in msg) or ("不会触发停卡" in msg)
+            assert fj["accounts_checked"] >= 1
+            again = client.post("/api/settings/check-alerts").json()
+            assert again["skipped_duplicates"] >= 1
+            # alerts never stop any GPU runtime
+            rts = client.get("/api/runtimes").json()["runtimes"]
+            assert len(rts) >= 1 and all(rt["status"] == "running" for rt in rts)
+        finally:
+            client.patch(
+                "/api/settings",
+                json={"updates": {"desktop_notify_enabled": "true", "alert_low_cu_threshold": "50"}},
+            )

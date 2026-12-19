@@ -8,12 +8,19 @@ import json
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
 from pydantic import BaseModel
 
 from ..database import db_cursor, get_all_settings, rows_to_dicts, set_setting, utc_now_iso
+from ..local_guard import (
+    get_or_create_local_token,
+    is_token_guard_enabled,
+    rotate_local_token,
+    token_preview,
+)
 from ..notifier import send_windows_desktop_notification
+from ..runtime_monitor import check_balance_and_expiry_alerts
 
 router = APIRouter(prefix="/api", tags=["ledger_and_settings"])
 
@@ -167,3 +174,43 @@ async def api_test_desktop_notify() -> dict[str, Any]:
         "桌面弹窗通道正常！抢到高内存算力卡后即使最小化浏览器也会第一时间通知你。",
     )
     return {"ok": bool(res.get("ok")), "detail": res, "message": "已发送 Windows 桌面强提醒弹窗" if res.get("ok") else "桌面通知仅支持 Windows 环境"}
+
+
+_LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient", "::ffff:127.0.0.1"}
+
+
+def _require_loopback_client(request: Request) -> None:
+    host = (request.client.host if request.client else "") or ""
+    if host.strip().lower() not in _LOOPBACK_CLIENTS:
+        raise HTTPException(status_code=403, detail="本地安全令牌仅允许从 127.0.0.1 本机访问")
+
+
+def _security_token_payload(token: str, *, rotated: bool = False) -> dict[str, Any]:
+    return {
+        "enabled": is_token_guard_enabled(),
+        "token_preview": token_preview(token),
+        "token": token,
+        "rotated": rotated,
+    }
+
+
+@router.get("/settings/security-token")
+def api_get_security_token(request: Request) -> dict[str, Any]:
+    """Return the local access token (127.0.0.1 only) so local console / CLI / MCP can copy it."""
+    _require_loopback_client(request)
+    return _security_token_payload(get_or_create_local_token())
+
+
+@router.post("/settings/security-token/rotate")
+def api_rotate_security_token(request: Request) -> dict[str, Any]:
+    """Rotate data/.access_token and return the brand-new token (127.0.0.1 only)."""
+    _require_loopback_client(request)
+    new_token = rotate_local_token()
+    return _security_token_payload(new_token, rotated=True)
+
+
+@router.post("/settings/check-alerts")
+async def api_check_alerts(request: Request) -> dict[str, Any]:
+    """Manually trigger low-CU / low-TTL / expiring-batch alert evaluation (never stops any GPU)."""
+    _require_loopback_client(request)
+    return await check_balance_and_expiry_alerts()

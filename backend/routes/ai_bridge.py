@@ -212,8 +212,26 @@ def get_ai_manifest() -> dict[str, Any]:
             f'python "{cli_path}" nb run <notebook_id> --mode colab_kernel --account A1 --gpu T4',
             f'python "{cli_path}" runtime list',
             f'python "{cli_path}" runtime pack-outputs <runtime_id>',
+            f'python "{cli_path}" runtime forwards',
+            f'python "{cli_path}" runtime probe-ports <runtime_id> --ports 8188,8888,6006',
+            f'python "{cli_path}" runtime diagnose <runtime_id> --remote-port 8188',
+            f'python "{cli_path}" runtime stop-forward <runtime_id> --remote-port 8188',
             f'python "{cli_path}" presets',
+            f'python "{cli_path}" token show',
+            f'python "{cli_path}" token rotate',
         ],
+        "new_endpoints": {
+            "multi_port_forward": "/api/runtimes/forwards | POST/DELETE /api/runtimes/{runtime_id}/forward?remote_port=8188",
+            "probe_ports": "GET /api/runtimes/{runtime_id}/probe-ports?ports=8188,8888,6006",
+            "diagnose_chain": "GET /api/runtimes/{runtime_id}/diagnose?remote_port=8188",
+            "notebook_presets": "GET/POST /api/notebooks/{notebook_id}/presets | POST /api/notebooks/{notebook_id}/presets/{preset_id}/apply | DELETE /api/notebooks/presets/{preset_id}",
+            "notebook_queue": "GET/POST /api/notebooks/queue | POST /api/notebooks/queue/stop | DELETE /api/notebooks/queue/{job_id}（串行执行，auto_stop_runtime=False）",
+            "env_snapshots": "GET /api/env-snapshots | POST /api/runtimes/{runtime_id}/env-snapshots | POST /api/env-snapshots/{id}/restore | GET /api/env-snapshots/{id}/download | DELETE /api/env-snapshots/{id}",
+            "account_health": "GET /api/accounts/health-matrix（账号健康分 + 24h × 区域成功率热力图）",
+            "model_gateway": "POST /v1/chat/completions（stream=true 返回 SSE data: [DONE]，响应头 X-Devil-Gateway-Mode: local_fallback）| PATCH /api/settings gateway_require_api_key=true 后需 Authorization: Bearer sk-devil-colab-...；GET/POST/DELETE /api/gateway/keys",
+            "backups": "POST /api/backups/prune | POST /api/backups/auto-run",
+            "security_token": "GET /api/settings/security-token | POST /api/settings/security-token/rotate（仅 127.0.0.1）| POST /api/settings/check-alerts",
+        },
         "live_context": {
             "accounts": accounts,
             "notebooks": notebooks,
@@ -258,6 +276,9 @@ def get_llms_txt() -> str:
         f"`colab_import_notebook`, `colab_get_notebook_detail`, `colab_update_notebook_params`, "
         f"`colab_push_notebook_to_drive`, `colab_run_notebook`, `colab_race_gpu`, `colab_race_presets`, `colab_cu_batches`, "
         f"`colab_manage_proxies`, `colab_manage_runtimes`, `colab_workbench`, `colab_drive`, `colab_models_and_gateway`, `colab_ledger`。\n\n"
+        f"新增工具：`colab_runtime_ports`（多端口转发/探活/链路诊断）、`colab_notebook_presets`（参数预设 CRUD/应用）、"
+        f"`colab_notebook_queue`（串行队列，auto_stop_runtime=False）、`colab_env_snapshots`（环境快照）、"
+        f"`colab_account_health`（账号健康矩阵 + 24h × 区域热力图）、`colab_local_api`（自动附带 data/.access_token）。\n\n"
         f"### 方式 B：统一 JSON CLI（零配置）\n"
         + "\n".join(f"- `{cmd}`" for cmd in m["cli_examples"])
         + "\n\n## 3. 算力卡保活与安全铁律\n"
@@ -265,4 +286,14 @@ def get_llms_txt() -> str:
         "- **任何操作不得导致已抢到的算力卡丢失或停止**：查看状态、改参、同步余额、推送 Drive、运行单元格或部署模型时，必须保持已在线算力卡持续存活不断连。\n"
         "- 绝不修改用户磁盘上的原始 `.ipynb` 文件（修改参数仅写回 `data/notebooks/` 副本）。\n"
         "- 绝不将解密后的 Google OAuth Token 打印到日志或输出给第三方。\n"
+        "\n## 4. 新接口速查\n"
+        "- 多端口转发：`GET /api/runtimes/forwards`；`POST /api/runtimes/{runtime_id}/forward` Body `{local_port, remote_port}`；`DELETE /api/runtimes/{runtime_id}/forward?remote_port=8188`（不传则停全部）。\n"
+        "- 多端口探活：`GET /api/runtimes/{runtime_id}/probe-ports?ports=8188,8888,6006`。\n"
+        "- 链路诊断：`GET /api/runtimes/{runtime_id}/diagnose?remote_port=8188`（本地 mihomo → Google API → Colab 代理 → 远端端口逐跳结果）。\n"
+        "- Notebook 参数预设：`GET/POST /api/notebooks/{notebook_id}/presets`，`POST /api/notebooks/{notebook_id}/presets/{preset_id}/apply`，`DELETE /api/notebooks/presets/{preset_id}`；串行队列 `GET/POST /api/notebooks/queue`（`runtime_id` + `items:[{notebook_id, preset_id?, cell_indices?}]`），队列始终 `auto_stop_runtime=False`。\n"
+        "- 环境快照：`GET /api/env-snapshots`，`POST /api/runtimes/{runtime_id}/env-snapshots` Body `{name, include_paths?}`，`POST /api/env-snapshots/{id}/restore` Body `{target_runtime_id}`，`GET /api/env-snapshots/{id}/download`，`DELETE /api/env-snapshots/{id}`。\n"
+        "- 账号健康矩阵：`GET /api/accounts/health-matrix`（健康分/限流/失败率/OAuth 剩余天数/建议 + 24h × 区域热力图 top5 与最佳时段）。\n"
+        "- 统一网关：`POST /v1/chat/completions`（`stream=true` 逐行 SSE，最后 `data: [DONE]`，响应头 `X-Devil-Gateway-Mode: local_fallback`）；开启 `gateway_require_api_key=true` 后需 `Authorization: Bearer sk-devil-colab-...`（错 Key 401 / 禁用 Key 403 / 超月配额 429 / 超 RPM 429），密钥管理 `GET/POST /api/gateway/keys`、`DELETE /api/gateway/keys/{key_id}`。\n"
+        "- 本地安全锁：`PATCH /api/settings` 设置 `local_access_token_enabled=true` 后所有 `/api/*` 与 `/v1/*` 需带 `X-Devil-Token`（或 `Authorization: Bearer` / `?token=` / `devil_token` Cookie），`/api/health` 始终放行；非法 Host 头 403；令牌查看/轮换 `GET /api/settings/security-token`、`POST /api/settings/security-token/rotate`（仅 127.0.0.1）；CLI 与 MCP 的本地 HTTP helper 自动读取 `data/.access_token`。\n"
+        "- 告警与备份：`POST /api/settings/check-alerts` 手动触发低 CU / 低 TTL / 批次临期检查；`POST /api/backups/prune` Body `{keep_last}` 清理旧快照；`POST /api/backups/auto-run` 立即执行一次自动备份策略。\n"
     )

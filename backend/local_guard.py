@@ -57,6 +57,56 @@ def get_or_create_local_token() -> str:
         return token
 
 
+def read_local_token() -> str:
+    """Read the existing local access token without creating one; empty string when absent."""
+    try:
+        existing = _TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return existing.lower() if _TOKEN_RE.fullmatch(existing) else ""
+
+
+def rotate_local_token() -> str:
+    """Generate and atomically persist a brand-new 32-byte hex local access token."""
+    with _TOKEN_LOCK:
+        token = secrets.token_hex(32)
+        tmp_path = _TOKEN_FILE.with_name(f".access_token.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        try:
+            _TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(token, encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, _TOKEN_FILE)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return token
+
+
+def token_preview(token: str) -> str:
+    """Short masked preview for UI display."""
+    if not token:
+        return ""
+    if len(token) <= 8:
+        return token[:2] + "***"
+    return f"{token[:4]}...{token[-4:]}"
+
+
+def local_auth_headers(headers: dict[str, str] | None = None) -> dict[str, str]:
+    """Attach the local X-Devil-Token when data/.access_token exists and the caller did not set one."""
+    out = dict(headers or {})
+    if any(str(k).lower() == "x-devil-token" for k in out):
+        return out
+    token = read_local_token()
+    if token:
+        out["X-Devil-Token"] = token
+    return out
+
+
 def _normalize_host(raw_host: str) -> str:
     host = raw_host.strip().lower()
     if not host:

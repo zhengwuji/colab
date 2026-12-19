@@ -423,6 +423,18 @@ def _ensure_base_defaults(cur: sqlite3.Cursor) -> None:
         "two_fa_enabled": "false",
         "encryption_enabled": "true",
         "last_backup_at": "",
+        "forward_use_local_proxy": "true",
+        "gateway_use_local_proxy": "true",
+        "gateway_require_api_key": "false",
+        "local_access_token_enabled": "false",
+        "allowed_hosts": "",
+        "auto_backup_enabled": "false",
+        "auto_backup_interval_hours": "24",
+        "auto_backup_keep_last": "10",
+        "alert_low_cu_threshold": "50",
+        "alert_low_ttl_hours": "2.0",
+        "alert_expiry_days": "3",
+        "mihomo_download_proxy": "",
     }
     for k, v in default_settings.items():
         cur.execute(
