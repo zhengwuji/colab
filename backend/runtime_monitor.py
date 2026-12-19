@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urljoin
@@ -21,6 +22,170 @@ from .config import COLAB_MAX_SESSION_HOURS, GPU_TIER_MAP, GPU_TIERS, REGION_MAP
 from .database import db_cursor, get_setting, new_id, rows_to_dicts, utc_now_iso
 from .security import encrypt_secret
 
+MONITOR_CONCURRENCY = 5
+KEEPALIVE_TIMEOUT_SEC = 30.0
+NVIDIA_SMI_TIMEOUT_SEC = 25.0
+ALERT_DEDUP_SEC = 6 * 3600.0
+
+# 纯内存运行态：连续保活失败计数、告警冷却与最近错误原因。
+_keepalive_fail_counts: dict[str, int] = {}
+_keepalive_warn_last_sent: dict[str, float] = {}
+_keepalive_last_errors: dict[str, str] = {}
+_alert_last_sent: dict[str, float] = {}
+
+
+def _parse_iso_utc(value: str) -> datetime | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _insert_security_event(event_type: str, detail: str, severity: str = "warning") -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO security_events (event_type, severity, source_ip, detail, acknowledged, created_at)
+            VALUES (?, ?, '127.0.0.1', ?, 0, ?)
+            """,
+            (event_type, severity, detail, utc_now_iso()),
+        )
+
+
+async def _dispatch_alert(title: str, message: str, *, desktop_always: bool = False) -> None:
+    """Push one alert to desktop (unless disabled) and Webhook; failures never propagate."""
+    from .notifier import send_windows_desktop_notification, send_webhook_notification
+
+    desktop_enabled = desktop_always or get_setting("desktop_notify_enabled", "true").strip().lower() != "false"
+    jobs: list[Any] = [send_webhook_notification(title, message)]
+    if desktop_enabled:
+        jobs.append(send_windows_desktop_notification(title, message))
+    await asyncio.gather(*jobs, return_exceptions=True)
+
+
+async def _record_keepalive_failure(runtime_id: str, account_alias: str, error: str) -> None:
+    count = _keepalive_fail_counts.get(runtime_id, 0) + 1
+    _keepalive_fail_counts[runtime_id] = count
+    reason = (error or "保活请求返回失败")[:240]
+    _keepalive_last_errors[runtime_id] = reason
+    if count < 3:
+        return
+
+    now_mono = time.monotonic()
+    last_warn = _keepalive_warn_last_sent.get(runtime_id)
+    if last_warn is not None and now_mono - last_warn < ALERT_DEDUP_SEC:
+        return
+    _keepalive_warn_last_sent[runtime_id] = now_mono
+    detail = (
+        f"算力卡 {runtime_id}（账号「{account_alias}」）连续 {count} 次保活失败：{reason}。"
+        "原算力卡保持运行且绝不自动释放，请检查代理网络、OAuth 凭据或云端会话状态。"
+    )
+    _insert_security_event("keepalive_warn", detail, severity="warning")
+    await _dispatch_alert("⚠️ 算力卡连续保活失败", detail)
+
+
+def _clear_keepalive_failure(runtime_id: str) -> None:
+    _keepalive_fail_counts.pop(runtime_id, None)
+    _keepalive_last_errors.pop(runtime_id, None)
+    _keepalive_warn_last_sent.pop(runtime_id, None)
+
+
+async def _heartbeat_one_runtime(rt: dict[str, Any]) -> None:
+    runtime_id = rt["id"]
+    alias = rt.get("account_alias") or runtime_id
+    outcome: dict[str, Any]
+    try:
+        raw = await asyncio.wait_for(
+            asyncio.to_thread(send_real_colab_keepalive_sync, rt),
+            timeout=KEEPALIVE_TIMEOUT_SEC,
+        )
+        outcome = raw if isinstance(raw, dict) else {"real": True, "ok": False, "error": "保活返回值异常"}
+    except asyncio.TimeoutError:
+        outcome = {"real": True, "ok": False, "error": f"保活请求超时（>{KEEPALIVE_TIMEOUT_SEC:g}s）"}
+    except Exception as exc:
+        outcome = {"real": True, "ok": False, "error": f"保活异常：{exc}"}
+
+    if outcome.get("ok"):
+        _clear_keepalive_failure(runtime_id)
+    else:
+        await _record_keepalive_failure(runtime_id, alias, str(outcome.get("error") or "保活请求返回失败"))
+
+
+async def _monitor_one_runtime(
+    rt: dict[str, Any],
+    tick: int,
+    now_iso: str,
+    scale_to_zero: bool,
+) -> None:
+    runtime_id = rt["id"]
+    is_real = bool(rt.get("encrypted_proxy_url") and not runtime_id.startswith("rt-"))
+
+    if is_real:
+        await _heartbeat_one_runtime(rt)
+
+        # Every ~60s poll real nvidia-smi VRAM & GPU utilization.
+        if tick % 3 == 0:
+            try:
+                smi = await asyncio.wait_for(
+                    asyncio.to_thread(poll_real_nvidia_smi_sync, rt),
+                    timeout=NVIDIA_SMI_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                smi = None
+            except Exception:
+                smi = None
+            if smi:
+                try:
+                    u_gb, t_gb, u_pct = smi
+                    with db_cursor() as cur:
+                        cur.execute(
+                            "UPDATE runtimes SET vram_used_gb = ?, vram_total_gb = ?, gpu_util_pct = ? WHERE id = ?",
+                            (u_gb, t_gb, u_pct, runtime_id),
+                        )
+                    rt["vram_used_gb"] = u_gb
+                    rt["vram_total_gb"] = t_gb
+                    rt["gpu_util_pct"] = u_pct
+                except Exception:
+                    pass
+
+    with db_cursor() as cur:
+        new_util = (
+            float(rt["gpu_util_pct"])
+            if is_real
+            else round(max(2.0, min(98.0, float(rt["gpu_util_pct"]) + random.uniform(-3.5, 4.0))), 1)
+        )
+        has_models = cur.execute(
+            "SELECT COUNT(*) FROM deployed_models WHERE runtime_id = ? AND status = 'running'",
+            (runtime_id,),
+        ).fetchone()[0]
+        new_idle = 0 if (has_models > 0 and new_util >= 8.0) else rt["idle_seconds"] + 20
+
+        cur.execute(
+            """
+            UPDATE runtimes
+            SET keepalive_count = keepalive_count + 1,
+                last_heartbeat_at = ?,
+                gpu_util_pct = ?,
+                idle_seconds = ?
+            WHERE id = ?
+            """,
+            (now_iso, new_util, new_idle, runtime_id),
+        )
+
+        idle_limit_sec = int(rt.get("auto_shutdown_idle_min", 0)) * 60
+        if scale_to_zero and idle_limit_sec > 0 and new_idle >= idle_limit_sec and has_models == 0:
+            asyncio.create_task(
+                stop_runtime_and_cleanup(
+                    runtime_id,
+                    reason=f"闲置超过 {rt['auto_shutdown_idle_min']} 分钟按用户开启的定时策略释放",
+                )
+            )
 
 def _map_colab_accel_to_tier(accel_str: str, machine_shape_str: str) -> dict[str, Any]:
     a = (accel_str or "").upper()
@@ -391,6 +556,226 @@ async def relay_runtime_zero_downtime(runtime_id: str, target_account_id: str | 
     }
 
 
+async def check_balance_and_expiry_alerts() -> dict[str, Any]:
+    """Write low-CU / shortest barrel TTL / expiring CU-batch alerts without ever stopping a runtime."""
+    try:
+        low_cu_threshold = float(get_setting("alert_low_cu_threshold", "50") or 50)
+    except (TypeError, ValueError):
+        low_cu_threshold = 50.0
+    try:
+        low_ttl_threshold = float(get_setting("alert_low_ttl_hours", "2.0") or 2.0)
+    except (TypeError, ValueError):
+        low_ttl_threshold = 2.0
+    try:
+        expiry_days = float(get_setting("alert_expiry_days", "3") or 3)
+    except (TypeError, ValueError):
+        expiry_days = 3.0
+
+    now = datetime.now(timezone.utc)
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db_cursor() as cur:
+        accounts = rows_to_dicts(cur.execute("SELECT * FROM accounts ORDER BY cu_balance DESC").fetchall())
+        batches = rows_to_dicts(
+            cur.execute("SELECT * FROM cu_batches WHERE remaining_cu > 0 ORDER BY expires_at ASC").fetchall()
+        )
+
+    account_map = {acc["id"]: acc for acc in accounts}
+    enriched = list_enriched_runtimes(include_stopped=False)
+
+    def _recommend_account(exclude_account_id: str) -> dict[str, Any] | None:
+        candidates = [
+            acc
+            for acc in accounts
+            if acc["id"] != exclude_account_id and str(acc.get("status") or "").lower() == "active"
+        ]
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda acc: float(acc.get("cu_balance") or 0.0))
+        return {
+            "id": best["id"],
+            "alias": best["alias"],
+            "cu_balance": round(float(best.get("cu_balance") or 0.0), 2),
+            "status": best.get("status") or "",
+        }
+
+    def _recommend_fields(exclude_account_id: str) -> dict[str, Any]:
+        rec = _recommend_account(exclude_account_id)
+        return {
+            "recommended_account": rec,
+            "recommended_account_id": rec["id"] if rec else "",
+            "recommended_account_alias": rec["alias"] if rec else "",
+        }
+
+    alert_candidates: list[dict[str, Any]] = []
+
+    # 1) 单账号 CU 余额低于阈值
+    for acc in accounts:
+        if str(acc.get("status") or "").lower() != "active":
+            continue
+        balance = float(acc.get("cu_balance") or 0.0)
+        if balance >= low_cu_threshold:
+            continue
+        rec_fields = _recommend_fields(acc["id"])
+        rec = rec_fields["recommended_account"]
+        rec_text = (
+            f"建议接力账号「{rec['alias']}」（余额 {rec['cu_balance']:.2f} CU）"
+            if rec
+            else "当前没有其他状态为 active 的可接力账号"
+        )
+        message = (
+            f"账号「{acc['alias']}」CU 余额 {balance:.2f} 低于阈值 {low_cu_threshold:g}；"
+            f"{rec_text}。已抢算力卡继续保活，不会自动停卡或释放。"
+        )
+        alert_candidates.append(
+            {
+                "key": f"low_cu:{acc['id']}",
+                "kind": "low_cu",
+                "event_type": "low_cu_alert",
+                "severity": "warning",
+                "account_id": acc["id"],
+                "account_alias": acc["alias"],
+                "cu_balance": round(balance, 2),
+                "threshold": low_cu_threshold,
+                "message": message,
+                **rec_fields,
+            }
+        )
+
+    # 2) 最短木桶续航（账号余额续航 vs 24h 会话上限）低于阈值
+    shortest_ttl_hours: float | None = None
+    shortest_ttl_runtime_id = ""
+    for ert in enriched:
+        ttl = float(ert.get("effective_ttl_hours") or 0.0)
+        if shortest_ttl_hours is None or ttl < shortest_ttl_hours:
+            shortest_ttl_hours = ttl
+            shortest_ttl_runtime_id = ert["id"]
+        if ttl >= low_ttl_threshold:
+            continue
+        account_id = ert["account_id"]
+        rec_fields = _recommend_fields(account_id)
+        rec = rec_fields["recommended_account"]
+        rec_text = (
+            f"建议接力账号「{rec['alias']}」（余额 {rec['cu_balance']:.2f} CU）"
+            if rec
+            else "当前没有其他状态为 active 的可接力账号"
+        )
+        message = (
+            f"算力卡 {ert['id']}（账号「{ert.get('account_alias', '')}」· {ert.get('gpu_tier', '')}）"
+            f"最短木桶续航 {ttl:.2f}h 低于阈值 {low_ttl_threshold:g}h"
+            f"（账号续航 {float(ert.get('account_ttl_hours') or 0.0):.2f}h，会话剩余 {float(ert.get('session_remaining_hours') or 0.0):.2f}h）；"
+            f"{rec_text}。已抢算力卡继续保活，绝不自动释放。"
+        )
+        alert_candidates.append(
+            {
+                "key": f"low_ttl:{ert['id']}",
+                "kind": "low_ttl",
+                "event_type": "low_ttl_alert",
+                "severity": "warning",
+                "runtime_id": ert["id"],
+                "account_id": account_id,
+                "account_alias": ert.get("account_alias", ""),
+                "gpu_tier": ert.get("gpu_tier", ""),
+                "effective_ttl_hours": round(ttl, 2),
+                "account_ttl_hours": float(ert.get("account_ttl_hours") or 0.0),
+                "session_remaining_hours": float(ert.get("session_remaining_hours") or 0.0),
+                "threshold": low_ttl_threshold,
+                "message": message,
+                **rec_fields,
+            }
+        )
+
+    # 3) CU 批次临近到期
+    for batch in batches:
+        expires_dt = _parse_iso_utc(str(batch.get("expires_at") or ""))
+        if expires_dt is None:
+            continue
+        days_left = (expires_dt - now).total_seconds() / 86400.0
+        if days_left < 0 or days_left > expiry_days:
+            continue
+        account_id = batch["account_id"]
+        acc = account_map.get(account_id, {})
+        alias = acc.get("alias") or account_id
+        remaining_cu = float(batch.get("remaining_cu") or 0.0)
+        rec_fields = _recommend_fields(account_id)
+        rec = rec_fields["recommended_account"]
+        rec_text = (
+            f"建议接力账号「{rec['alias']}」（余额 {rec['cu_balance']:.2f} CU）"
+            if rec
+            else "当前没有其他状态为 active 的可接力账号"
+        )
+        message = (
+            f"账号「{alias}」CU 批次 {batch['id']} 剩余 {remaining_cu:.2f} CU 将在 {days_left:.1f} 天后到期"
+            f"（{batch.get('expires_at')}，预警窗口 {expiry_days:g} 天）；"
+            f"{rec_text}。仅提醒备份/接力，不会触发停卡或释放操作。"
+        )
+        alert_candidates.append(
+            {
+                "key": f"batch_expiry:{batch['id']}",
+                "kind": "batch_expiry",
+                "event_type": "batch_expiry_alert",
+                "severity": "warning",
+                "batch_id": batch["id"],
+                "account_id": account_id,
+                "account_alias": alias,
+                "remaining_cu": round(remaining_cu, 2),
+                "expires_at": batch.get("expires_at"),
+                "days_left": round(days_left, 2),
+                "threshold_days": expiry_days,
+                "message": message,
+                **rec_fields,
+            }
+        )
+
+    now_mono = time.monotonic()
+    for key, ts in list(_alert_last_sent.items()):
+        if now_mono - ts >= ALERT_DEDUP_SEC:
+            _alert_last_sent.pop(key, None)
+
+    alerts: list[dict[str, Any]] = []
+    skipped_duplicates = 0
+    for alert in alert_candidates:
+        key = alert["key"]
+        last = _alert_last_sent.get(key)
+        if last is not None and now_mono - last < ALERT_DEDUP_SEC:
+            skipped_duplicates += 1
+            continue
+        _alert_last_sent[key] = now_mono
+        alerts.append(alert)
+
+    if alerts:
+        with db_cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO security_events (event_type, severity, source_ip, detail, acknowledged, created_at)
+                VALUES (?, ?, '127.0.0.1', ?, 0, ?)
+                """,
+                [
+                    (alert["event_type"], alert["severity"], alert["message"], now_iso)
+                    for alert in alerts
+                ],
+            )
+        await asyncio.gather(
+            *(_dispatch_alert("⚠️ 魔鬼colab辅助 · 余额与续航预警", alert["message"]) for alert in alerts),
+            return_exceptions=True,
+        )
+
+    return {
+        "checked_at": now_iso,
+        "thresholds": {
+            "low_cu": low_cu_threshold,
+            "low_ttl_hours": low_ttl_threshold,
+            "expiry_days": expiry_days,
+        },
+        "alerts": alerts,
+        "alert_count": len(alerts),
+        "skipped_duplicates": skipped_duplicates,
+        "accounts_checked": len(accounts),
+        "batches_checked": len(batches),
+        "shortest_ttl_hours": round(shortest_ttl_hours, 2) if shortest_ttl_hours is not None else None,
+        "shortest_ttl_runtime_id": shortest_ttl_runtime_id,
+    }
+
+
 async def background_monitor_loop() -> None:
     """Periodic real Google Colab keep-alive heartbeats, live VRAM telemetry, cloud sync, and optional idle watchdog."""
     tick = 0
@@ -404,49 +789,16 @@ async def background_monitor_loop() -> None:
             with db_cursor() as cur:
                 running = rows_to_dicts(cur.execute("SELECT * FROM runtimes WHERE status = 'running'").fetchall())
 
-            for rt in running:
-                # 1. Real cloud keep-alive ping + proxy token auto-refresh for real Colab runtimes
-                if rt.get("encrypted_proxy_url") and not rt["id"].startswith("rt-"):
-                    await asyncio.to_thread(send_real_colab_keepalive_sync, rt)
-                    # Every ~60s poll real nvidia-smi VRAM & GPU utilization
-                    if tick % 3 == 0:
-                        smi = await asyncio.to_thread(poll_real_nvidia_smi_sync, rt)
-                        if smi:
-                            u_gb, t_gb, u_pct = smi
-                            with db_cursor() as cur:
-                                cur.execute(
-                                    "UPDATE runtimes SET vram_used_gb = ?, vram_total_gb = ?, gpu_util_pct = ? WHERE id = ?",
-                                    (u_gb, t_gb, u_pct, rt["id"]),
-                                )
-                            rt["gpu_util_pct"] = u_pct
+            sem = asyncio.Semaphore(MONITOR_CONCURRENCY)
 
-                with db_cursor() as cur:
-                    new_util = (
-                        rt["gpu_util_pct"]
-                        if (rt.get("encrypted_proxy_url") and not rt["id"].startswith("rt-"))
-                        else round(max(2.0, min(98.0, rt["gpu_util_pct"] + random.uniform(-3.5, 4.0))), 1)
-                    )
-                    has_models = cur.execute(
-                        "SELECT COUNT(*) FROM deployed_models WHERE runtime_id = ? AND status = 'running'",
-                        (rt["id"],),
-                    ).fetchone()[0]
-                    new_idle = 0 if (has_models > 0 and new_util >= 8.0) else rt["idle_seconds"] + 20
+            async def _guarded_monitor(rt: dict[str, Any]) -> None:
+                async with sem:
+                    await _monitor_one_runtime(rt, tick, now_iso, scale_to_zero)
 
-                    cur.execute(
-                        """
-                        UPDATE runtimes
-                        SET keepalive_count = keepalive_count + 1,
-                            last_heartbeat_at = ?,
-                            gpu_util_pct = ?,
-                            idle_seconds = ?
-                        WHERE id = ?
-                        """,
-                        (now_iso, new_util, new_idle, rt["id"]),
-                    )
-
-                    idle_limit_sec = int(rt.get("auto_shutdown_idle_min", 0)) * 60
-                    if scale_to_zero and idle_limit_sec > 0 and new_idle >= idle_limit_sec and has_models == 0:
-                        asyncio.create_task(stop_runtime_and_cleanup(rt["id"], reason=f"闲置超过 {rt['auto_shutdown_idle_min']} 分钟按用户开启的定时策略释放"))
+            await asyncio.gather(
+                *(_guarded_monitor(rt) for rt in running),
+                return_exceptions=True,
+            )
 
             # Every 6 ticks (~2 minutes), sync live cloud assignments & calibrate hourly CU rates
             if tick % 6 == 0 and get_setting("driver_mode", "real_cli") == "real_cli":
@@ -473,8 +825,23 @@ async def background_monitor_loop() -> None:
                                     f"⏱️ 自动接力预热完成（{ert['gpu_tier']}）",
                                     f"原卡 {ert['account_alias']} 临近会话/余额上限，已提前为你预热接班卡 {relay_res['new_account_alias']}（原卡继续保活不释放）！",
                                 )
-                            except Exception:
-                                pass
+                            except Exception as relay_exc:
+                                reason = str(relay_exc)[:240]
+                                detail = (
+                                    f"自动接力预热失败：算力卡 {ert['id']}（账号「{ert.get('account_alias', '')}」· {ert.get('gpu_tier', '')}）"
+                                    f"未能预热接班卡，原因：{reason}。原算力卡继续保活，不会被释放。"
+                                )
+                                _insert_security_event("auto_relay_error", detail, severity="warning")
+                                try:
+                                    from .notifier import send_windows_desktop_notification as _notify_desktop
+
+                                    await _notify_desktop("⚠️ 自动接力预热失败", detail)
+                                except Exception:
+                                    pass
+
+            # Every 15 ticks (~5 minutes): alert on low CU, shortest barrel TTL and expiring CU batches. Never stops GPUs.
+            if tick % 15 == 0:
+                await check_balance_and_expiry_alerts()
         except asyncio.CancelledError:
             break
         except Exception:

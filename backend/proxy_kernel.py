@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import io
+import os
 import shutil
+import secrets
 import subprocess
 import sys
 import zipfile
@@ -19,6 +23,60 @@ from .proxy_manager import generate_mihomo_config
 MIHOMO_CONFIG_FILE = DATA_DIR / "mihomo_runtime.yaml"
 MIHOMO_PID_FILE = DATA_DIR / "mihomo.pid"
 MIHOMO_LOG_FILE = DATA_DIR / "mihomo.log"
+MIHOMO_LOG_MAX_BYTES = 5 * 1024 * 1024
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Check a PID without spawning tasklist; use OpenProcess on Windows and kill(pid, 0) elsewhere."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        get_exit_code_process = kernel32.GetExitCodeProcess
+        get_exit_code_process.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        get_exit_code_process.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+
+        handle = open_process(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD()
+            if not get_exit_code_process(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == _STILL_ACTIVE
+        finally:
+            close_handle(handle)
+
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _rotate_log_if_needed() -> None:
+    """Keep one previous log file once mihomo.log exceeds 5 MiB."""
+    try:
+        if not MIHOMO_LOG_FILE.exists() or MIHOMO_LOG_FILE.stat().st_size <= MIHOMO_LOG_MAX_BYTES:
+            return
+        old_log = MIHOMO_LOG_FILE.with_name(MIHOMO_LOG_FILE.name + ".old")
+        os.replace(MIHOMO_LOG_FILE, old_log)
+    except OSError:
+        pass
 
 
 class ProxyKernelManager:
@@ -45,8 +103,7 @@ class ProxyKernelManager:
         if MIHOMO_PID_FILE.exists():
             try:
                 pid = int(MIHOMO_PID_FILE.read_text(encoding="utf-8").strip())
-                out = subprocess.check_output(["tasklist", "/FI", f"PID eq {pid}"], text=True, errors="ignore")
-                if str(pid) in out:
+                if _pid_is_alive(pid):
                     return True
             except Exception:
                 pass
@@ -87,16 +144,21 @@ class ProxyKernelManager:
                 **self.status(),
             }
 
+        _rotate_log_if_needed()
         log_fh = open(MIHOMO_LOG_FILE, "a", encoding="utf-8")
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        self._proc = subprocess.Popen(
-            [str(bin_path), "-f", str(MIHOMO_CONFIG_FILE)],
-            cwd=str(DATA_DIR),
-            stdout=log_fh,
-            stderr=log_fh,
-            stdin=subprocess.DEVNULL,
-            creationflags=flags,
-        )
+        try:
+            self._proc = subprocess.Popen(
+                [str(bin_path), "-f", str(MIHOMO_CONFIG_FILE)],
+                cwd=str(DATA_DIR),
+                stdout=log_fh,
+                stderr=log_fh,
+                stdin=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        finally:
+            # Popen 已把句柄继承给子进程，父进程立即关闭自己的副本避免长期占用日志文件。
+            log_fh.close()
         self._started_at = utc_now_iso()
         MIHOMO_PID_FILE.write_text(str(self._proc.pid), encoding="utf-8")
         return {"ok": True, "message": f"mihomo 代理内核已启动 (PID {self._proc.pid})", **self.status()}
@@ -122,7 +184,7 @@ class ProxyKernelManager:
             MIHOMO_PID_FILE.unlink(missing_ok=True)
         return {"ok": True, "stopped": stopped, **self.status()}
 
-    def download_official_binary(self) -> dict[str, Any]:
+    def download_official_binary(self, proxy_url: str = "") -> dict[str, Any]:
         """Download latest official Windows amd64 mihomo binary directly from MetaCubeX GitHub Releases into bin/mihomo.exe."""
         existing = self.resolve_binary()
         if existing:
@@ -131,8 +193,13 @@ class ProxyKernelManager:
         BIN_DIR.mkdir(parents=True, exist_ok=True)
         target_exe = BIN_DIR / ("mihomo.exe" if sys.platform == "win32" else "mihomo")
         api_url = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+        proxy = (proxy_url or get_setting("mihomo_download_proxy", "")).strip()
         try:
-            with httpx.Client(timeout=httpx.Timeout(20.0, read=90.0), follow_redirects=True) as client:
+            with httpx.Client(
+                timeout=httpx.Timeout(20.0, read=90.0),
+                follow_redirects=True,
+                proxy=proxy or None,
+            ) as client:
                 rel = client.get(api_url, headers={"Accept": "application/vnd.github+json"}).json()
                 assets = rel.get("assets") or []
                 asset = next(
@@ -153,7 +220,31 @@ class ProxyKernelManager:
 
                 dl_resp = client.get(asset["browser_download_url"])
                 dl_resp.raise_for_status()
-                with zipfile.ZipFile(io.BytesIO(dl_resp.content)) as zf:
+                archive_bytes = dl_resp.content
+                expected_sha256 = ""
+                raw_digest = str(asset.get("digest") or "").strip().lower()
+                if raw_digest.startswith("sha256:"):
+                    expected_sha256 = raw_digest.split(":", 1)[1].strip()
+                    if len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256):
+                        return {
+                            "ok": False,
+                            "message": f"官方 Release 的 SHA256 digest 字段格式无效：{asset.get('digest')!r}，已拒绝写入内核文件",
+                            **self.status(),
+                        }
+                actual_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+                if expected_sha256 and not secrets.compare_digest(actual_sha256, expected_sha256):
+                    return {
+                        "ok": False,
+                        "sha256_verified": False,
+                        "expected_sha256": expected_sha256,
+                        "actual_sha256": actual_sha256,
+                        "message": (
+                            "官方 Release 压缩包 SHA256 校验失败，已拒绝落盘："
+                            f"期望 {expected_sha256}，实际 {actual_sha256}"
+                        ),
+                        **self.status(),
+                    }
+                with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
                     exe_member = next((m for m in zf.namelist() if m.lower().endswith(".exe")), None)
                     if not exe_member:
                         return {"ok": False, "message": "压缩包中未找到 .exe 可执行文件", **self.status()}
@@ -161,6 +252,10 @@ class ProxyKernelManager:
             return {
                 "ok": True,
                 "downloaded": True,
+                "sha256_verified": bool(expected_sha256),
+                "expected_sha256": expected_sha256,
+                "actual_sha256": actual_sha256,
+                "proxy_used": proxy,
                 "message": f"已下载官方 mihomo 内核 ({rel.get('tag_name', '')}) 至 {target_exe}",
                 **self.status(),
             }
