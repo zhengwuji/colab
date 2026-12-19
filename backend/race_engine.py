@@ -16,7 +16,7 @@ from .colab_driver import (
     release_with_guard,
 )
 from .config import GPU_TIER_MAP, REGION_MAP
-from .database import db_cursor, local_hm, new_id, rows_to_dicts, utc_now_iso
+from .database import db_cursor, get_setting, local_hm, new_id, rows_to_dicts, utc_now_iso
 from .notifier import notify_race_won
 from .proxy_manager import pick_best_node_for_region, record_node_success, trip_circuit
 from .security import encrypt_secret
@@ -616,12 +616,15 @@ class RaceEngine:
                     if won_count >= target_win_count:
                         break
 
-                # Wait before next round (shorter in simulation when poll_interval_sec is small, with optional jitter)
+                # 等待下一轮：模拟模式保留轻量加速；真机模式严格尊重用户的轮询配置（仅做 >=1s 下限保护）。
                 wait_sec = float(poll_interval_sec)
                 if jitter_enabled:
                     wait_sec = round(wait_sec * random.uniform(0.8, 1.35), 2)
-                # Cap sleep slightly during fast simulation so interactive UI feels snappy
-                effective_wait = min(wait_sec, 2.2) if poll_interval_sec <= 5 else min(wait_sec, 4.0)
+                driver_mode = get_setting("driver_mode", "real_cli").strip().lower()
+                if driver_mode == "simulation":
+                    effective_wait = min(wait_sec, 2.2)
+                else:
+                    effective_wait = max(wait_sec, 1.0)
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=effective_wait)
                 except asyncio.TimeoutError:
