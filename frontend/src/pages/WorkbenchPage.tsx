@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Download, ExternalLink, FileText, Folder, Image as ImageIcon, Link2, Package, Plus, Power, RefreshCw, Repeat, Save, Send, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react';
 import { apiFetch } from '../api';
 import type { OpsTemplateItem, RuntimeItem } from '../types';
+import PortDiagnosticsPanel from '../components/workbench/PortDiagnosticsPanel';
+import EnvSnapshotsPanel from '../components/workbench/EnvSnapshotsPanel';
 
 interface OutputMediaItem {
   name: string;
@@ -479,6 +481,26 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ initialRuntimeId, 
           </div>
         </div>
       )}
+
+      {/* 多端口转发 + 常用端口探活 + 逐跳链路体检 */}
+      <PortDiagnosticsPanel
+        runtimes={runtimes}
+        runtimeId={selectedId}
+        refreshKey={selectedId}
+        onToast={onToast}
+        onSelectRuntime={(id) => {
+          setSelectedId(id);
+          const target = runtimes.find((r) => r.id === id);
+          if (target) setIdleMin(target.auto_shutdown_idle_min);
+        }}
+      />
+
+      {/* 云端环境快照：创建 / 下载 / 一键恢复 / 删除 */}
+      <EnvSnapshotsPanel
+        runtimes={runtimes}
+        refreshKey={selectedId}
+        onToast={onToast}
+      />
 
       {/* Main Split: Web Terminal + File Explorer */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">

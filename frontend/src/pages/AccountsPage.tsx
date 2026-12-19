@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Clock, ExternalLink, KeyRound, Layers, Loader2, Plus, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { Activity, CheckCircle2, Clock, ExternalLink, KeyRound, Layers, Loader2, Plus, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { apiFetch } from '../api';
 import { Modal } from '../components/Modal';
+import { AccountHealthHeatmap } from '../components/accounts/AccountHealthHeatmap';
 import type { AccountItem, CuBatchItem } from '../types';
 
 interface AccountsPageProps {
@@ -20,6 +21,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [policy, setPolicy] = useState('most_balance');
   const [recommendedOrder, setRecommendedOrder] = useState<string[]>([]);
+  const [viewTab, setViewTab] = useState<'accounts' | 'health'>('accounts');
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState<'oauth' | 'manual'>('oauth');
 
@@ -362,8 +364,36 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
         </div>
       </div>
 
-      {/* Responsive Accounts Table */}
-      <div tabIndex={0} role="region" aria-label="托管算力账号列表" className="table-wrapper">
+      {/* View Tabs: 账号列表 / 健康度与出卡热力图 */}
+      <div className="inline-flex items-center gap-1 p-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs">
+        <button
+          type="button"
+          onClick={() => setViewTab('accounts')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
+            viewTab === 'accounts'
+              ? 'bg-[var(--bg-surface)] text-blue-600 dark:text-blue-400 shadow-xs'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <Users className="w-3.5 h-3.5" /> 账号与批次管理
+        </button>
+        <button
+          type="button"
+          onClick={() => setViewTab('health')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
+            viewTab === 'health'
+              ? 'bg-[var(--bg-surface)] text-emerald-600 dark:text-emerald-400 shadow-xs'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <Activity className="w-3.5 h-3.5" /> 健康度与出卡热力图
+        </button>
+      </div>
+
+      {viewTab === 'health' ? (
+        <AccountHealthHeatmap onToast={onToast} refreshKey={accounts.length} />
+      ) : (
+        <div tabIndex={0} role="region" aria-label="托管算力账号列表" className="table-wrapper">
         <table>
           <thead>
             <tr>
@@ -492,7 +522,8 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ onRefreshGlobal, onT
             )}
           </tbody>
         </table>
-      </div>
+        </div>
+      )}
 
       {/* Add Account Modal — Google One-Click OAuth Redirect First! */}
       <Modal open={addOpen} title="添加 Google Colab 算力账号" onClose={handleCloseModal} maxWidth="560px">
