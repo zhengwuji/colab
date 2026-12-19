@@ -9,6 +9,69 @@ interface GatewayPageProps {
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
+type GatewayMode = 'real_proxy' | 'local_fallback';
+
+interface DevilMeta {
+  runtime_id?: string;
+  account_alias?: string;
+  gpu_tier?: string;
+  latency_ms?: number;
+  tokens_per_sec?: number;
+  mode?: GatewayMode | string;
+  service_port?: number;
+  fallback_reason?: string;
+}
+
+interface ChatEntry {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  meta?: string;
+  gatewayMode?: GatewayMode;
+  fallbackReason?: string;
+}
+
+interface StreamChunk {
+  id?: string;
+  model?: string;
+  choices?: Array<{ delta?: { content?: string | null }; finish_reason?: string | null }>;
+  usage?: Record<string, number>;
+  devil_meta?: DevilMeta;
+  error?: { message?: string };
+}
+
+const readResponseError = async (response: Response): Promise<string> => {
+  const text = await response.text();
+  if (text) {
+    try {
+      const data = JSON.parse(text) as { detail?: unknown; error?: { message?: string } | string; message?: string };
+      if (typeof data.detail === 'string') return data.detail;
+      if (data.detail && typeof data.detail === 'object') return JSON.stringify(data.detail);
+      if (typeof data.error === 'string') return data.error;
+      if (data.error && typeof data.error === 'object' && data.error.message) return data.error.message;
+      if (typeof data.message === 'string') return data.message;
+    } catch {
+      // fall through to raw response text
+    }
+  }
+  return text || `请求失败 (HTTP ${response.status})`;
+};
+
+const formatChatMeta = (modelName: string, meta?: DevilMeta): string => {
+  const parts: string[] = [];
+  if (modelName) parts.push(modelName);
+  if (meta?.account_alias) parts.push(`${meta.account_alias}/${meta.gpu_tier || ''}`);
+  if (meta?.latency_ms !== undefined) parts.push(`${meta.latency_ms}ms`);
+  if (meta?.tokens_per_sec !== undefined) parts.push(`${meta.tokens_per_sec} tok/s`);
+  if (meta?.service_port) parts.push(`port ${meta.service_port}`);
+  return parts.join(' · ');
+};
+
+const readSseMode = (meta?: DevilMeta): GatewayMode | undefined => {
+  if (meta?.mode === 'real_proxy' || meta?.mode === 'local_fallback') return meta.mode;
+  return undefined;
+};
+
 export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialModelName, onToast }) => {
   const [tab, setTab] = useState<'chat' | 'video' | 'arena' | 'benchmark'>(initialTab || 'chat');
   const [models, setModels] = useState<DeployedModel[]>([]);
@@ -16,8 +79,10 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialMod
   // Chat state
   const [chatModel, setChatModel] = useState(initialModelName || '');
   const [chatInput, setChatInput] = useState('');
-  const [chatHistory, setChatHistory] = useState<Array<{ role: 'user' | 'assistant'; content: string; meta?: string }>>([]);
+  const [chatHistory, setChatHistory] = useState<ChatEntry[]>([]);
   const [chatBusy, setChatBusy] = useState(false);
+  const [streamEnabled, setStreamEnabled] = useState(true);
+  const [gatewayKey, setGatewayKey] = useState('');
 
   // Video state
   const [videoPrompt, setVideoPrompt] = useState('赛博朋克霓虹雨夜，一台透明水冷量子超算主机镜头缓慢环绕，电影级光追，4K');
@@ -75,22 +140,152 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialMod
     if (!chatInput.trim()) return;
     const prompt = chatInput.trim();
     setChatInput('');
-    setChatHistory((prev) => [...prev, { role: 'user', content: prompt }]);
+    const userId = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const assistantId = `assistant-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setChatHistory((prev) => [
+      ...prev,
+      { id: userId, role: 'user', content: prompt },
+      { id: assistantId, role: 'assistant', content: '', meta: streamEnabled ? '正在连接流式输出...' : '正在生成...' },
+    ]);
     setChatBusy(true);
+    let streamedContent = '';
+    let currentMode: GatewayMode | undefined;
+    let currentFallbackReason: string | undefined;
+    const updateAssistant = (patch: Partial<ChatEntry>) => {
+      setChatHistory((prev) => prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m)));
+    };
     try {
-      const res = await apiFetch<{
-        model: string;
-        choices: Array<{ message: { content: string } }>;
-        devil_meta?: { account_alias: string; gpu_tier: string; latency_ms: number; tokens_per_sec: number };
-      }>('/v1/chat/completions', {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const trimmedKey = gatewayKey.trim();
+      if (trimmedKey) headers.Authorization = `Bearer ${trimmedKey}`;
+
+      const response = await fetch('/v1/chat/completions', {
         method: 'POST',
-        body: JSON.stringify({ model: chatModel || null, messages: [{ role: 'user', content: prompt }] }),
+        headers,
+        body: JSON.stringify({
+          model: chatModel || null,
+          messages: [{ role: 'user', content: prompt }],
+          stream: streamEnabled,
+        }),
       });
-      const meta = res.devil_meta
-        ? `${res.model} · ${res.devil_meta.account_alias}/${res.devil_meta.gpu_tier} · ${res.devil_meta.latency_ms}ms · ${res.devil_meta.tokens_per_sec} tok/s`
-        : res.model;
-      setChatHistory((prev) => [...prev, { role: 'assistant', content: res.choices[0]?.message?.content || '', meta }]);
+      if (!response.ok) {
+        throw new Error(await readResponseError(response));
+      }
+
+      const headerMode = response.headers.get('x-devil-gateway-mode');
+      const headerReason = response.headers.get('x-devil-fallback-reason');
+      if (headerMode === 'real_proxy' || headerMode === 'local_fallback') currentMode = headerMode;
+      if (headerReason) {
+        try {
+          currentFallbackReason = decodeURIComponent(headerReason);
+        } catch {
+          currentFallbackReason = headerReason;
+        }
+      }
+
+      if (!streamEnabled) {
+        const res = (await response.json()) as {
+          model: string;
+          choices: Array<{ message: { content: string } }>;
+          devil_meta?: DevilMeta;
+        };
+        const mode = readSseMode(res.devil_meta) || currentMode;
+        const fallbackReason = res.devil_meta?.fallback_reason || currentFallbackReason;
+        updateAssistant({
+          content: res.choices[0]?.message?.content || '',
+          meta: formatChatMeta(res.model, res.devil_meta),
+          gatewayMode: mode,
+          fallbackReason,
+        });
+        return;
+      }
+
+      updateAssistant({
+        gatewayMode: currentMode,
+        fallbackReason: currentFallbackReason,
+        meta: currentFallbackReason ? `离线回退：${currentFallbackReason}` : 'SSE 流式接收中...',
+      });
+      if (!response.body) {
+        throw new Error('当前浏览器不支持读取流式响应体');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let modelName = chatModel;
+      let lastMeta: DevilMeta | undefined;
+      let streamError: string | undefined;
+
+      const consumeLine = (rawLine: string) => {
+        const line = rawLine.replace(/\r$/, '').trim();
+        if (!line.startsWith('data:')) return;
+        const payloadText = line.slice(5).trim();
+        if (!payloadText || payloadText === '[DONE]') return;
+        let chunk: StreamChunk;
+        try {
+          chunk = JSON.parse(payloadText) as StreamChunk;
+        } catch {
+          return;
+        }
+        if (chunk.error?.message) streamError = chunk.error.message;
+        if (chunk.model) modelName = chunk.model;
+        if (chunk.devil_meta) {
+          lastMeta = chunk.devil_meta;
+          const mode = readSseMode(chunk.devil_meta);
+          if (mode) currentMode = mode;
+          if (chunk.devil_meta.fallback_reason) currentFallbackReason = chunk.devil_meta.fallback_reason;
+        }
+        const piece = chunk.choices?.[0]?.delta?.content;
+        if (typeof piece === 'string' && piece.length > 0) {
+          streamedContent += piece;
+          updateAssistant({
+            content: streamedContent,
+            gatewayMode: currentMode,
+            fallbackReason: currentFallbackReason,
+            meta: formatChatMeta(modelName, lastMeta) || '流式输出中...',
+          });
+        } else if (chunk.devil_meta) {
+          updateAssistant({
+            gatewayMode: currentMode,
+            fallbackReason: currentFallbackReason,
+            meta: formatChatMeta(modelName, lastMeta),
+          });
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIndex = buffer.indexOf('\n');
+        while (newlineIndex >= 0) {
+          const rawLine = buffer.slice(0, newlineIndex);
+          buffer = buffer.slice(newlineIndex + 1);
+          consumeLine(rawLine);
+          newlineIndex = buffer.indexOf('\n');
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) consumeLine(buffer);
+
+      updateAssistant({
+        content: streamedContent,
+        gatewayMode: currentMode,
+        fallbackReason: currentFallbackReason,
+        meta: formatChatMeta(modelName, lastMeta) || (streamError ? `流式中断：${streamError}` : ''),
+      });
+      if (streamError) onToast(streamError, 'err');
     } catch (err) {
+      if (streamedContent) {
+        updateAssistant({
+          content: streamedContent,
+          meta: `流式连接中断：${(err as Error).message}`,
+          gatewayMode: currentMode,
+          fallbackReason: currentFallbackReason,
+        });
+      } else {
+        setChatHistory((prev) => prev.filter((m) => m.id !== assistantId));
+      }
       onToast((err as Error).message, 'err');
     } finally {
       setChatBusy(false);
@@ -220,8 +415,29 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialMod
                   <option key={m.id} value={m.model_name}>
                     {m.model_name} ({m.account_alias} · {m.gpu_tier})
                   </option>
-                ))}
+              ))}
             </select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={streamEnabled}
+                onChange={(e) => setStreamEnabled(e.target.checked)}
+                className="accent-blue-600"
+              />
+              流式输出 (SSE)
+            </label>
+            <input
+              type="password"
+              value={gatewayKey}
+              onChange={(e) => setGatewayKey(e.target.value)}
+              placeholder="网关 API Key（可选，留空则不鉴权）"
+              aria-label="网关 API Key"
+              autoComplete="off"
+              className="flex-1 min-w-[220px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs outline-none focus:border-blue-500"
+            />
           </div>
 
           <div className="h-[340px] overflow-y-auto space-y-3 p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]">
@@ -230,8 +446,8 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialMod
                 向在线大模型发送任意问题，实时验证统一网关路由与吞吐速度
               </div>
             ) : (
-              chatHistory.map((m, idx) => (
-                <div key={idx} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
+              chatHistory.map((m) => (
+                <div key={m.id} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
                   <div
                     className={`max-w-[82%] px-3.5 py-2.5 rounded-2xl text-xs whitespace-pre-wrap leading-relaxed ${
                       m.role === 'user' ? 'bg-blue-600 text-white' : 'bg-[var(--bg-surface)] border border-[var(--border-subtle)]'
@@ -239,7 +455,35 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ initialTab, initialMod
                   >
                     {m.content}
                   </div>
-                  {m.meta && <span className="text-[10px] text-[var(--text-muted)] mt-1">{m.meta}</span>}
+                  {m.role === 'assistant' && (
+                    <div className="mt-1.5 space-y-1 max-w-[82%]">
+                      {m.gatewayMode && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {m.gatewayMode === 'real_proxy' ? (
+                            <span
+                              title="响应来自真实 Colab 远端推理代理"
+                              className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30"
+                            >
+                              真实远端反代
+                            </span>
+                          ) : (
+                            <span
+                              title={m.fallbackReason || '离线本地回退'}
+                              className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/30"
+                            >
+                              离线回退
+                            </span>
+                          )}
+                          {m.gatewayMode === 'local_fallback' && m.fallbackReason && (
+                            <span className="text-[10px] text-amber-700 dark:text-amber-400 break-all">
+                              {m.fallbackReason}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {m.meta && <span className="block text-[10px] text-[var(--text-muted)]">{m.meta}</span>}
+                    </div>
+                  )}
                 </div>
               ))
             )}

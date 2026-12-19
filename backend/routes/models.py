@@ -5,18 +5,24 @@ from __future__ import annotations
 import asyncio
 import secrets
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..database import db_cursor, new_id, rows_to_dicts, utc_now_iso
 from ..model_gateway import (
+    GatewayAuthError,
+    _iter_prepared_chat_stream,
+    _prepare_chat_stream,
     deploy_recipe_to_runtime,
     estimate_vram,
     handle_chat_completion,
     handle_video_generation,
     run_model_benchmark,
     undeploy_model,
+    validate_gateway_api_key,
 )
 
 router = APIRouter(tags=["models_and_gateway"])
@@ -48,6 +54,7 @@ class DeployRequest(BaseModel):
     recipe_id: str
     runtime_id: str
     allow_cohost: bool = True
+    service_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class BenchmarkRequest(BaseModel):
@@ -65,6 +72,8 @@ class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[dict[str, Any]]
     temperature: float = 0.7
+    stream: bool = False
+    service_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class VideoGenRequest(BaseModel):
@@ -72,6 +81,7 @@ class VideoGenRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     duration_sec: int = Field(5, ge=2, le=15)
     resolution: str = "1080p"
+    service_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class ArenaRequest(BaseModel):
@@ -138,7 +148,12 @@ def list_models(include_stopped: bool = False) -> dict[str, Any]:
 @router.post("/api/models/deploy")
 def api_deploy_model(req: DeployRequest) -> dict[str, Any]:
     try:
-        return deploy_recipe_to_runtime(req.recipe_id, req.runtime_id, req.allow_cohost)
+        return deploy_recipe_to_runtime(
+            req.recipe_id,
+            req.runtime_id,
+            req.allow_cohost,
+            service_port=req.service_port,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -210,8 +225,27 @@ async def run_arena(req: ArenaRequest) -> dict[str, Any]:
 # --- Standard OpenAI-Compatible Unified Gateway Endpoints ---
 
 
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    if authorization is None:
+        return None
+    value = authorization.strip()
+    if value.lower().startswith("bearer "):
+        return value.split(" ", 1)[1].strip()
+    return value or None
+
+
+def _authorize_gateway(authorization: str | None) -> dict[str, Any] | None:
+    api_key = _extract_bearer_token(authorization)
+    try:
+        return validate_gateway_api_key(api_key)
+    except GatewayAuthError as exc:
+        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from exc
+
+
 @router.get("/v1/models")
-def openai_list_models() -> dict[str, Any]:
+def openai_list_models(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize_gateway(authorization)
     with db_cursor() as cur:
         rows = rows_to_dicts(cur.execute("SELECT * FROM deployed_models WHERE status = 'running'").fetchall())
     return {
@@ -230,19 +264,77 @@ def openai_list_models() -> dict[str, Any]:
 
 
 @router.post("/v1/chat/completions")
-async def openai_chat_completions(req: ChatCompletionRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    api_key = None
-    if authorization and authorization.lower().startswith("bearer "):
-        api_key = authorization.split(" ", 1)[1].strip()
+async def openai_chat_completions(
+    req: ChatCompletionRequest,
+    response: Response,
+    authorization: str | None = Header(default=None),
+) -> Any:
+    key_row = _authorize_gateway(authorization)
+    api_key = str(key_row["api_key"]) if key_row else None
+
+    if req.stream:
+        try:
+            stream_handle = await _prepare_chat_stream(
+                req.model,
+                req.messages,
+                temperature=req.temperature,
+                api_key=api_key,
+                service_port=req.service_port,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        mode = str(stream_handle.get("mode") or "local_fallback")
+        headers: dict[str, str] = {
+            "Cache-Control": "no-cache",
+            "X-Devil-Gateway-Mode": mode,
+            "X-Accel-Buffering": "no",
+        }
+        if stream_handle.get("fallback_reason"):
+            headers["X-Devil-Fallback-Reason"] = quote(str(stream_handle["fallback_reason"]), safe="")
+        resolved = stream_handle.get("resolved") or {}
+        if resolved.get("service_port"):
+            headers["X-Devil-Service-Port"] = str(resolved["service_port"])
+        return StreamingResponse(
+            _iter_prepared_chat_stream(stream_handle),
+            media_type="text/event-stream",
+            headers=headers,
+        )
+
     try:
-        return await handle_chat_completion(req.model, req.messages, req.temperature, api_key=api_key)
+        result = await handle_chat_completion(
+            req.model,
+            req.messages,
+            req.temperature,
+            api_key=api_key,
+            stream=False,
+            service_port=req.service_port,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    meta = result.get("devil_meta") if isinstance(result.get("devil_meta"), dict) else {}
+    response.headers["X-Devil-Gateway-Mode"] = str(meta.get("mode") or "local_fallback")
+    return result
 
 
 @router.post("/v1/videos/generations")
-async def openai_video_generations(req: VideoGenRequest) -> dict[str, Any]:
+async def openai_video_generations(
+    req: VideoGenRequest,
+    response: Response,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    key_row = _authorize_gateway(authorization)
+    api_key = str(key_row["api_key"]) if key_row else None
     try:
-        return await handle_video_generation(req.model, req.prompt, req.duration_sec, req.resolution)
+        result = await handle_video_generation(
+            req.model,
+            req.prompt,
+            req.duration_sec,
+            req.resolution,
+            api_key=api_key,
+            service_port=req.service_port,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    meta = result.get("devil_meta") if isinstance(result.get("devil_meta"), dict) else {}
+    response.headers["X-Devil-Gateway-Mode"] = str(meta.get("mode") or "local_fallback")
+    return result
