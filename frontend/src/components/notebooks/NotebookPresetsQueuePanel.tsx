@@ -3,7 +3,10 @@ import {
   AlertTriangle,
   Bell,
   CheckCircle2,
+  Copy,
   Download,
+  Eye,
+  FileWarning,
   Layers,
   ListChecks,
   Loader2,
@@ -15,6 +18,7 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { apiFetch, formatTimeShort } from '../../api';
@@ -68,6 +72,80 @@ interface DraftRow {
 
 interface PresetListResponse {
   presets?: NotebookPresetItem[];
+}
+
+interface PresetPreviewChange {
+  cell_index: number;
+  name: string;
+  type: string;
+  value_hidden: boolean;
+  old_value?: unknown;
+  new_value?: unknown;
+}
+
+interface PresetPreviewResult {
+  notebook_id: string;
+  preset_id: string;
+  preset_name: string;
+  revision: string;
+  can_apply: boolean;
+  changes: PresetPreviewChange[];
+  changed_count: number;
+  unchanged_count: number;
+  missing: Array<{ name: string; cell_index?: number | null; code: string }>;
+  ambiguous: Array<{ name: string; cell_indices: number[]; code: string }>;
+  invalid: Array<{ name: string; cell_index?: number | null; code: string; message?: string }>;
+  missing_count: number;
+  ambiguous_count: number;
+  invalid_count: number;
+}
+
+interface QueuePreflightIssue {
+  index?: number | null;
+  code: string;
+  field?: string;
+  cell_indices?: number[];
+  severity: 'error' | 'warning';
+  message: string;
+}
+
+interface QueuePreflightResult {
+  ok: boolean;
+  plan_revision: string;
+  runtime_id: string;
+  mode: string;
+  issues: QueuePreflightIssue[];
+  errors: QueuePreflightIssue[];
+  warnings: QueuePreflightIssue[];
+  steps: Array<{
+    index: number;
+    notebook_id: string;
+    preset_id?: string | null;
+    changed_count: number;
+    ok: boolean;
+    errors: QueuePreflightIssue[];
+    warnings: QueuePreflightIssue[];
+  }>;
+}
+
+interface QueueJobReport {
+  app_version: string;
+  job_status: string;
+  mode: string;
+  total_steps: number;
+  elapsed_sec: number;
+  error_code?: string | null;
+  error_suggestion?: string | null;
+  steps: Array<{
+    step: number;
+    notebook_alias: string;
+    status: string;
+    elapsed_sec: number;
+    mode: string;
+    error_code?: string | null;
+    suggestion?: string | null;
+  }>;
+  markdown: string;
 }
 
 const EMPTY_QUEUE: QueueState = {
@@ -227,6 +305,10 @@ export default function NotebookPresetsQueuePanel({
   const [savingPreset, setSavingPreset] = useState(false);
   const [applyingId, setApplyingId] = useState('');
   const [deletingPresetId, setDeletingPresetId] = useState('');
+  const [previewLoadingId, setPreviewLoadingId] = useState('');
+  const [previewData, setPreviewData] = useState<PresetPreviewResult | null>(null);
+  const [previewError, setPreviewError] = useState('');
+  const [previewConflict, setPreviewConflict] = useState(false);
 
   const [presetCache, setPresetCache] = useState<Record<string, NotebookPresetItem[]>>({});
   const [cacheLoading, setCacheLoading] = useState<Record<string, boolean>>({});
@@ -240,9 +322,13 @@ export default function NotebookPresetsQueuePanel({
   const [draft, setDraft] = useState<DraftRow[]>(() => [newDraftRow(notebookId || '')]);
   const [autoZip, setAutoZip] = useState(true);
   const [notifyStep, setNotifyStep] = useState(true);
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflight, setPreflight] = useState<QueuePreflightResult | null>(null);
   const [startingQueue, setStartingQueue] = useState(false);
   const [stoppingQueue, setStoppingQueue] = useState(false);
   const [deletingJobId, setDeletingJobId] = useState('');
+  const [reportLoadingId, setReportLoadingId] = useState('');
+  const [reportData, setReportData] = useState<{ jobId: string; report: QueueJobReport } | null>(null);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
 
   const notify = useCallback(
@@ -417,31 +503,61 @@ export default function NotebookPresetsQueuePanel({
     }
   };
 
-  const handleApplyPreset = async (preset: NotebookPresetItem) => {
-    setApplyingId(preset.id);
+  const handlePreviewPreset = async (preset: NotebookPresetItem) => {
+    setPreviewLoadingId(preset.id);
+    setPreviewError('');
+    setPreviewConflict(false);
+    try {
+      const res = await apiFetch<PresetPreviewResult>(
+        `/api/notebooks/${encodeURIComponent(notebookId)}/presets/${encodeURIComponent(preset.id)}/preview`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      setPreviewData(res);
+    } catch (e) {
+      notify(`预览预设差异失败：${errText(e)}`, 'err');
+    } finally {
+      setPreviewLoadingId('');
+    }
+  };
+
+  const handleConfirmApplyPreview = async () => {
+    if (!previewData || !previewData.can_apply) return;
+    setApplyingId(previewData.preset_id);
+    setPreviewError('');
+    setPreviewConflict(false);
     try {
       const res = await apiFetch<{
         message?: string;
         changed_count?: number;
         applied?: number;
         preset_name?: string;
-      }>(`/api/notebooks/${encodeURIComponent(notebookId)}/presets/${encodeURIComponent(preset.id)}/apply`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      const changed = res.changed_count ?? res.applied;
-      notify(
-        res.message ||
-          (typeof changed === 'number'
-            ? `已应用预设「${preset.name}」，更新 ${changed} 项参数`
-            : `已应用预设「${preset.name}」`),
+      }>(
+        `/api/notebooks/${encodeURIComponent(notebookId)}/presets/${encodeURIComponent(previewData.preset_id)}/apply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ expected_revision: previewData.revision }),
+        },
       );
+      const changed = res.changed_count ?? res.applied ?? previewData.changed_count;
+      notify(res.message || `已应用预设「${previewData.preset_name}」，更新 ${changed} 项参数`);
+      setPreviewData(null);
       await onApplied?.();
     } catch (e) {
+      const status = (e as { status?: number }).status;
+      if (status === 409) {
+        setPreviewConflict(true);
+        setPreviewError(errText(e) || '预设或剧本已发生变化，请重新预览后再确认');
+      } else {
+        setPreviewError(`应用预设失败：${errText(e)}`);
+      }
       notify(`应用预设失败：${errText(e)}`, 'err');
     } finally {
       setApplyingId('');
     }
+  };
+
+  const handleApplyPreset = async (preset: NotebookPresetItem) => {
+    await handlePreviewPreset(preset);
   };
 
   const handleDeletePreset = async (preset: NotebookPresetItem) => {
@@ -453,6 +569,8 @@ export default function NotebookPresetsQueuePanel({
       setDraft((rows) =>
         rows.map((row) => (row.presetId === preset.id ? { ...row, presetId: '' } : row)),
       );
+      setPreflight(null);
+      if (previewData?.preset_id === preset.id) setPreviewData(null);
       await loadPresets();
     } catch (e) {
       notify(`删除预设失败：${errText(e)}`, 'err');
@@ -463,33 +581,41 @@ export default function NotebookPresetsQueuePanel({
 
   const addDraftRow = () => {
     setDraft((rows) => [...rows, newDraftRow()]);
+    setPreflight(null);
   };
 
   const updateDraftRow = (key: string, patch: Partial<DraftRow>) => {
     setDraft((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
+    setPreflight(null);
   };
 
   const removeDraftRow = (key: string) => {
     setDraft((rows) => rows.filter((row) => row.key !== key));
+    setPreflight(null);
   };
 
-  const handleStartQueue = async () => {
-    if (!targetRuntimeId) {
-      notify('请选择一张运行中的算力卡', 'err');
-      return;
-    }
+  const buildDraftPayload = () => {
     const rows = draft.filter((row) => row.notebookId.trim());
-    if (rows.length === 0) {
-      notify('请至少添加一个剧本到队列', 'err');
-      return;
-    }
     const items: NotebookQueueDraftItem[] = rows.map((row) => ({
       notebook_id: row.notebookId,
       ...(row.presetId ? { preset_id: row.presetId } : {}),
     }));
-    setStartingQueue(true);
+    return items;
+  };
+
+  const handlePreflightQueue = async () => {
+    const items = buildDraftPayload();
+    if (!targetRuntimeId) {
+      notify('请先选择一张运行中的算力卡', 'err');
+      return;
+    }
+    if (items.length === 0) {
+      notify('请至少添加一个剧本到队列', 'err');
+      return;
+    }
+    setPreflightLoading(true);
     try {
-      const res = await apiFetch<{ message?: string; job?: NotebookQueueJob }>('/api/notebooks/queue', {
+      const res = await apiFetch<QueuePreflightResult>('/api/notebooks/queue/preflight', {
         method: 'POST',
         body: JSON.stringify({
           runtime_id: targetRuntimeId,
@@ -498,14 +624,101 @@ export default function NotebookPresetsQueuePanel({
           notify_on_step: notifyStep,
         }),
       });
+      setPreflight(res);
+      if (res.ok) {
+        notify(`队列检查通过（共 ${res.steps.length} 步，${res.warnings.length} 条提示），可点击启动`);
+      } else {
+        const first = res.errors[0];
+        notify(
+          `队列检查发现 ${res.errors.length} 个阻断项：${first?.message || first?.code || '请核对步骤配置'}`,
+          'err',
+        );
+      }
+    } catch (e) {
+      notify(`队列检查失败：${errText(e)}`, 'err');
+    } finally {
+      setPreflightLoading(false);
+    }
+  };
+
+  const handleStartQueue = async () => {
+    if (!targetRuntimeId) {
+      notify('请选择一张运行中的算力卡', 'err');
+      return;
+    }
+    const items = buildDraftPayload();
+    if (items.length === 0) {
+      notify('请至少添加一个剧本到队列', 'err');
+      return;
+    }
+    if (preflight && !preflight.ok) {
+      notify('队列检查存在阻断项，请先修复并重新检查队列', 'err');
+      return;
+    }
+    setStartingQueue(true);
+    try {
+      const payload: Record<string, unknown> = {
+        runtime_id: targetRuntimeId,
+        items,
+        auto_zip_outputs: autoZip,
+        notify_on_step: notifyStep,
+      };
+      if (preflight?.plan_revision) {
+        payload.plan_revision = preflight.plan_revision;
+      }
+      const res = await apiFetch<{ message?: string; job?: NotebookQueueJob }>('/api/notebooks/queue', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
       notify(res.message || `已启动串行队列：${items.length} 个剧本依次执行，全程保活不自动停卡`);
       setDraft([newDraftRow(notebookId || '')]);
+      setPreflight(null);
       await loadQueue(false);
     } catch (e) {
+      const status = (e as { status?: number }).status;
+      if (status === 409) {
+        setPreflight(null);
+      }
       notify(`启动队列失败：${errText(e)}`, 'err');
     } finally {
       setStartingQueue(false);
     }
+  };
+
+  const handleOpenReport = async (jobId: string) => {
+    setReportLoadingId(jobId);
+    try {
+      const report = await apiFetch<QueueJobReport>(
+        `/api/notebooks/queue/${encodeURIComponent(jobId)}/report`,
+      );
+      setReportData({ jobId, report });
+    } catch (e) {
+      notify(`生成排障报告失败：${errText(e)}`, 'err');
+    } finally {
+      setReportLoadingId('');
+    }
+  };
+
+  const handleCopyReportMarkdown = async () => {
+    if (!reportData) return;
+    try {
+      await navigator.clipboard.writeText(reportData.report.markdown);
+      notify('已复制脱敏排障报告（Markdown）');
+    } catch {
+      notify('复制失败，请手动全选复制', 'err');
+    }
+  };
+
+  const handleDownloadReportJson = () => {
+    if (!reportData) return;
+    const { markdown: _md, ...jsonData } = reportData.report;
+    const blob = new Blob([JSON.stringify(jsonData, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `devil_colab_queue_report_${reportData.jobId.slice(0, 8)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleStopQueue = async () => {
@@ -702,15 +915,22 @@ export default function NotebookPresetsQueuePanel({
                     )}
                     {flat.length > 0 && (
                       <div className="flex flex-wrap gap-1">
-                        {flat.slice(0, 4).map((item, index) => (
-                          <span
-                            key={`${item.name}-${index}`}
-                            className="max-w-full truncate text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] text-[var(--text-muted)]"
-                            title={`${item.name} = ${formatValue(item.value)}`}
-                          >
-                            {item.name}={formatValue(item.value)}
-                          </span>
-                        ))}
+                        {flat.slice(0, 4).map((item, index) => {
+                          const upperName = (item.name || '').toUpperCase();
+                          const isSecret = ['KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'COOKIE', 'AUTH', 'CRED', 'PASS'].some(
+                            (hint) => upperName.includes(hint),
+                          );
+                          const shownVal = isSecret ? '已隐藏' : formatValue(item.value);
+                          return (
+                            <span
+                              key={`${item.name}-${index}`}
+                              className="max-w-full truncate text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] text-[var(--text-muted)]"
+                              title={`${item.name} = ${shownVal}`}
+                            >
+                              {item.name}={shownVal}
+                            </span>
+                          );
+                        })}
                         {flat.length > 4 && (
                           <span className="text-[10px] text-[var(--text-muted)] px-1 py-0.5">
                             +{flat.length - 4}
@@ -723,10 +943,14 @@ export default function NotebookPresetsQueuePanel({
                         type="button"
                         className="btn-primary !py-1 !px-2.5 text-[11px] flex items-center gap-1"
                         onClick={() => void handleApplyPreset(preset)}
-                        disabled={applying || deleting}
+                        disabled={applying || deleting || previewLoadingId === preset.id}
                       >
-                        {applying ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
-                        应用到当前参数
+                        {previewLoadingId === preset.id || applying ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : (
+                          <Eye size={11} />
+                        )}
+                        预览差异 / 应用
                       </button>
                       <button
                         type="button"
@@ -760,7 +984,10 @@ export default function NotebookPresetsQueuePanel({
             <select
               className="input !py-1.5 text-xs flex-1 min-w-[190px]"
               value={targetRuntimeId}
-              onChange={(e) => setTargetRuntimeId(e.target.value)}
+              onChange={(e) => {
+                setTargetRuntimeId(e.target.value);
+                setPreflight(null);
+              }}
               aria-label="串行队列目标算力卡"
               disabled={queueActive}
             >
@@ -799,10 +1026,16 @@ export default function NotebookPresetsQueuePanel({
             {draft.map((row, index) => {
               const rowPresets = row.notebookId ? presetCache[row.notebookId] || [] : [];
               const rowLoading = row.notebookId ? Boolean(cacheLoading[row.notebookId]) : false;
+              const stepCheck = preflight?.steps.find((s) => s.index === index);
+              const hasStepErr = Boolean(stepCheck && !stepCheck.ok);
               return (
                 <div
                   key={row.key}
-                  className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-2"
+                  className={`flex flex-wrap items-center gap-2 rounded-md border p-2 ${
+                    hasStepErr
+                      ? 'border-red-500/60 bg-red-500/5'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-card)]'
+                  }`}
                 >
                   <span className="text-[10px] w-5 h-5 shrink-0 rounded-full bg-sky-500/10 text-sky-500 border border-sky-500/20 flex items-center justify-center font-semibold">
                     {index + 1}
@@ -872,7 +1105,10 @@ export default function NotebookPresetsQueuePanel({
                 type="checkbox"
                 className="accent-sky-500"
                 checked={autoZip}
-                onChange={(e) => setAutoZip(e.target.checked)}
+                onChange={(e) => {
+                  setAutoZip(e.target.checked);
+                  setPreflight(null);
+                }}
                 disabled={queueActive}
               />
               <Package size={12} className="text-sky-500" />
@@ -883,7 +1119,10 @@ export default function NotebookPresetsQueuePanel({
                 type="checkbox"
                 className="accent-sky-500"
                 checked={notifyStep}
-                onChange={(e) => setNotifyStep(e.target.checked)}
+                onChange={(e) => {
+                  setNotifyStep(e.target.checked);
+                  setPreflight(null);
+                }}
                 disabled={queueActive}
               />
               <Bell size={12} className="text-sky-500" />
@@ -891,12 +1130,57 @@ export default function NotebookPresetsQueuePanel({
             </label>
           </div>
 
+          {preflight && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-[11px] space-y-1.5 ${
+                preflight.ok
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300'
+              }`}
+              role="status"
+            >
+              <div className="font-semibold flex items-center gap-1.5">
+                {preflight.ok ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+                {preflight.ok
+                  ? `检查通过：共 ${preflight.steps.length} 步，可安全入队（未修改任何副本或实例）`
+                  : `检查发现 ${preflight.errors.length} 个阻断项，请先修复再入队`}
+              </div>
+              {preflight.errors.map((err, i) => (
+                <div key={`pe-${i}`} className="pl-5">
+                  {typeof err.index === 'number' ? `第 ${err.index + 1} 项 · ` : ''}
+                  <span className="font-mono">{err.code}</span>
+                  {err.field ? ` (${err.field})` : ''}：{err.message}
+                </div>
+              ))}
+              {preflight.warnings.map((w, i) => (
+                <div key={`pw-${i}`} className="pl-5 text-amber-700 dark:text-amber-300">
+                  提示 <span className="font-mono">{w.code}</span>：{w.message}
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1"
+              onClick={() => void handlePreflightQueue()}
+              disabled={preflightLoading || queueActive || !targetRuntimeId || draft.every((row) => !row.notebookId)}
+            >
+              {preflightLoading ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+              检查队列
+            </button>
             <button
               type="button"
               className="btn-primary !py-1.5 !px-3 text-xs flex items-center gap-1"
               onClick={() => void handleStartQueue()}
-              disabled={startingQueue || queueActive || !targetRuntimeId || draft.every((row) => !row.notebookId)}
+              disabled={
+                startingQueue ||
+                queueActive ||
+                !targetRuntimeId ||
+                draft.every((row) => !row.notebookId) ||
+                Boolean(preflight && !preflight.ok)
+              }
             >
               {startingQueue ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
               启动串行队列
@@ -1046,7 +1330,21 @@ export default function NotebookPresetsQueuePanel({
                     {job.finished_at && <span>结束 {formatTimeShort(job.finished_at)}</span>}
                     <button
                       type="button"
-                      className="ml-auto text-[11px] text-red-500 hover:bg-red-500/10 rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40"
+                      className="ml-auto text-[11px] text-sky-600 dark:text-sky-400 hover:bg-sky-500/10 rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40"
+                      onClick={() => void handleOpenReport(job.id)}
+                      disabled={reportLoadingId === job.id}
+                      title="生成不含路径/密钥/原始日志的脱敏排障报告"
+                    >
+                      {reportLoadingId === job.id ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <FileWarning size={11} />
+                      )}
+                      生成排障报告
+                    </button>
+                    <button
+                      type="button"
+                      className="text-[11px] text-red-500 hover:bg-red-500/10 rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40"
                       onClick={() => void handleDeleteJob(job)}
                       disabled={deleting || isActive}
                       title={isActive ? '运行中的队列请先停止，再删除' : '删除这条任务记录'}
@@ -1212,6 +1510,199 @@ export default function NotebookPresetsQueuePanel({
           </div>
         )}
       </div>
+      {/* T04: 预设应用差异预览弹窗 */}
+      {previewData && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="预设差异预览"
+        >
+          <div className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl shadow-2xl max-w-lg w-full p-4 space-y-3 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[var(--text-primary)]">
+                预览预设差异 · {previewData.preset_name}
+              </div>
+              <button
+                type="button"
+                className="p-1 rounded hover:bg-[var(--bg-surface-2)] text-[var(--text-muted)]"
+                onClick={() => setPreviewData(null)}
+                aria-label="关闭预览"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              <span className="px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20">
+                变化 {previewData.changed_count}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface-2)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+                未变化 {previewData.unchanged_count}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                未匹配 {previewData.missing_count}
+              </span>
+              {previewData.ambiguous_count > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-red-500/10 text-red-500 border border-red-500/20">
+                  歧义 {previewData.ambiguous_count}
+                </span>
+              )}
+              {previewData.invalid_count > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-red-500/10 text-red-500 border border-red-500/20">
+                  类型无效 {previewData.invalid_count}
+                </span>
+              )}
+            </div>
+
+            {previewError && (
+              <div className="text-xs text-red-500 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <span>{previewError}</span>
+                {previewConflict && (
+                  <button
+                    type="button"
+                    className="btn-secondary !py-1 !px-2 text-[11px]"
+                    onClick={() =>
+                      void handlePreviewPreset({
+                        id: previewData.preset_id,
+                        name: previewData.preset_name,
+                        notebook_id: previewData.notebook_id,
+                        params: {},
+                      } as NotebookPresetItem)
+                    }
+                  >
+                    重新预览
+                  </button>
+                )}
+              </div>
+            )}
+
+            {previewData.changes.length === 0 ? (
+              <div className="text-xs text-[var(--text-muted)] py-3 text-center rounded-lg border border-dashed border-[var(--border-subtle)]">
+                无参数变化（0 项变化）
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {previewData.changes.map((ch) => (
+                  <div
+                    key={`${ch.cell_index}-${ch.name}`}
+                    className="text-xs font-mono px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]"
+                  >
+                    第 {ch.cell_index} 格 · {ch.name} ·{' '}
+                    {ch.value_hidden ? (
+                      <span className="text-[var(--text-muted)] font-sans">已隐藏（非白名单/敏感参数）</span>
+                    ) : (
+                      <span>
+                        {formatValue(ch.old_value)} → {formatValue(ch.new_value)}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {previewData.missing.length > 0 && (
+              <div className="text-[11px] text-amber-600 dark:text-amber-400 space-y-0.5">
+                <div className="font-semibold">未匹配参数（阻断应用）：</div>
+                {previewData.missing.map((m, i) => (
+                  <div key={`mm-${i}`} className="font-mono">
+                    · {m.name}
+                    {typeof m.cell_index === 'number' ? `（第 ${m.cell_index} 格）` : ''}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {previewData.ambiguous.length > 0 && (
+              <div className="text-[11px] text-red-500 space-y-0.5">
+                <div className="font-semibold">存在同名多格歧义（阻断应用）：</div>
+                {previewData.ambiguous.map((a, i) => (
+                  <div key={`am-${i}`} className="font-mono">
+                    · {a.name}（出现在第 {a.cell_indices.join('、')} 格）
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {previewData.invalid.length > 0 && (
+              <div className="text-[11px] text-red-500 space-y-0.5">
+                <div className="font-semibold">参数类型错误（阻断应用）：</div>
+                {previewData.invalid.map((inv, i) => (
+                  <div key={`iv-${i}`}>· {inv.message || `${inv.name} 类型不符`}</div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                className="btn-secondary !py-1.5 !px-3 text-xs"
+                onClick={() => setPreviewData(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary !py-1.5 !px-3 text-xs flex items-center gap-1"
+                disabled={!previewData.can_apply || applyingId === previewData.preset_id}
+                onClick={() => void handleConfirmApplyPreview()}
+              >
+                {applyingId === previewData.preset_id ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <CheckCircle2 size={12} />
+                )}
+                确认应用
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* T07: 脱敏 AI 排障报告弹窗 */}
+      {reportData && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="脱敏排障报告"
+        >
+          <div className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl shadow-2xl max-w-lg w-full p-4 space-y-3 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[var(--text-primary)]">
+                脱敏排障报告（不含路径、密钥与原始日志）
+              </div>
+              <button
+                type="button"
+                className="p-1 rounded hover:bg-[var(--bg-surface-2)] text-[var(--text-muted)]"
+                onClick={() => setReportData(null)}
+                aria-label="关闭报告"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <pre className="text-xs font-mono whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3 text-[var(--text-primary)]">
+              {reportData.report.markdown}
+            </pre>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1"
+                onClick={() => void handleCopyReportMarkdown()}
+              >
+                <Copy size={12} /> 复制 Markdown
+              </button>
+              <button
+                type="button"
+                className="btn-primary !py-1.5 !px-3 text-xs flex items-center gap-1"
+                onClick={handleDownloadReportJson}
+              >
+                <Download size={12} /> 下载 JSON
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

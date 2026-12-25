@@ -13,6 +13,7 @@ from fastapi.responses import PlainTextResponse
 
 from ..config import APP_NAME, APP_VERSION
 from ..database import db_cursor, rows_to_dicts
+from ..tool_catalog import get_tool_catalog, get_tool_count, render_tools_markdown
 
 router = APIRouter(tags=["ai_bridge"])
 
@@ -81,7 +82,7 @@ def build_ai_prompt_snippet(
         f"   - 仅查看在线显卡状态（禁止擅自停机）：python \"{cli}\" runtime list\n"
         f"   - 打包下载容器产出至本机 data/downloads：python \"{cli}\" runtime pack-outputs <runtime_id>\n"
         f"   - 查看 90 天算力批次临期余额：python \"{cli}\" accounts batches --account A1\n"
-        f"2. MCP Server（如已配置）：{sys.executable} \"{mcp_py}\"（暴露 18 个 colab_* 高阶工具）。\n"
+        f"2. MCP Server（如已配置）：{sys.executable} \"{mcp_py}\"（暴露 {get_tool_count()} 个 colab_* 高阶工具，详情见 /api/ai-manifest 的 tools 字段与 /llms.txt）。\n"
         f"3. 实时自发现文档：若本地服务未启动可先运行 python \"{launcher_py}\" start --no-browser，随后访问 http://127.0.0.1:8765/llms.txt 获取完整接口说明。\n\n"
         f"【最高操作铁律（必须严格遵守）】\n"
         f"- 抢到算力卡后默认一直持续保活，绝不自动释放实例！除非我明确手动指令「停止/释放某张卡」，严禁调用 runtime stop、严禁传 auto_stop_runtime=True 或 --auto-stop、严禁开启自动关机/自动清理。\n"
@@ -136,15 +137,9 @@ def sync_runtime_location_registry() -> dict[str, str]:
         f"- **当前实时软件路径**：`{root}`（每次启动自动刷新，也可读取 `{pointer}` 或 `http://127.0.0.1:8765/api/ai-manifest` 获取最新位置）\n"
         "- **本地服务地址**：`http://127.0.0.1:8765`（纯本机运行，无公网暴露）\n\n"
         "## 1. 优先调用方式（按优先级）\n\n"
-        "### 方式 A：MCP 工具（若已接入 `devil-colab` MCP Server）\n"
+        f"### 方式 A：MCP 工具（若已接入 `devil-colab` MCP Server，共 {get_tool_count()} 个工具）\n"
         f"MCP 启动命令：`{sys.executable} \"{mcp_path}\"`\n"
-        "- `colab_status`：查看全池账号、真实 CU 余额、在线 GPU、最短木桶续航与已导入 `.ipynb`。\n"
-        "- `colab_list_accounts` / `colab_sync_accounts(account=\"\")`：列出账号或向 Google Colab 实时刷新 CU 余额。\n"
-        "- `colab_import_notebook(file_path)` / `colab_get_notebook_detail(notebook_id)`：导入本机 `.ipynb` 并读取单元格与 `#@param` 表单参数。\n"
-        "- `colab_update_notebook_params(notebook_id, updates)`：修改 `#@param` 参数（仅改副本，不破坏用户原文件）。\n"
-        "- `colab_push_notebook_to_drive(notebook_id, account=\"A1\")`：一键上传到已授权账号的 Google Drive 并返回官方 Colab 直达链接。\n"
-        "- `colab_run_notebook(notebook_id, exec_mode=\"colab_kernel\"|\"local_python\"|\"dry_run\", account=\"A1\", accelerator=\"T4\", auto_stop_runtime=False)`：实时流式执行单元格并获取逐格完整输出（默认持续保活）。\n"
-        "- `colab_race_gpu` / `colab_manage_proxies` / `colab_manage_runtimes` / `colab_models_and_gateway` / `colab_ledger`。\n\n"
+        f"{render_tools_markdown()}\n\n"
         "### 方式 B：统一 JSON CLI（零配置，随时可用）\n"
         "```powershell\n"
         f"python \"{cli_path}\" status\n"
@@ -198,6 +193,8 @@ def get_ai_manifest() -> dict[str, Any]:
         "llms_txt_url": "http://127.0.0.1:8765/llms.txt",
         "cli_path": cli_path,
         "skill_path": skill_path,
+        "tools": get_tool_catalog(),
+        "tool_count": get_tool_count(),
         "mcp_config": mcp_cfg,
         "mcp_config_json": json.dumps(mcp_cfg, ensure_ascii=False, indent=2),
         "ai_prompt": build_ai_prompt_snippet(accounts=accounts, notebooks=notebooks),
@@ -224,8 +221,8 @@ def get_ai_manifest() -> dict[str, Any]:
             "multi_port_forward": "/api/runtimes/forwards | POST/DELETE /api/runtimes/{runtime_id}/forward?remote_port=8188",
             "probe_ports": "GET /api/runtimes/{runtime_id}/probe-ports?ports=8188,8888,6006",
             "diagnose_chain": "GET /api/runtimes/{runtime_id}/diagnose?remote_port=8188",
-            "notebook_presets": "GET/POST /api/notebooks/{notebook_id}/presets | POST /api/notebooks/{notebook_id}/presets/{preset_id}/apply | DELETE /api/notebooks/presets/{preset_id}",
-            "notebook_queue": "GET/POST /api/notebooks/queue | POST /api/notebooks/queue/stop | DELETE /api/notebooks/queue/{job_id}（串行执行，auto_stop_runtime=False）",
+            "notebook_presets": "GET/POST /api/notebooks/{notebook_id}/presets | POST /api/notebooks/{notebook_id}/presets/{preset_id}/preview | POST /api/notebooks/{notebook_id}/presets/{preset_id}/apply | DELETE /api/notebooks/presets/{preset_id}",
+            "notebook_queue": "GET/POST /api/notebooks/queue | POST /api/notebooks/queue/preflight | GET /api/notebooks/queue/{job_id}/report | POST /api/notebooks/queue/stop | DELETE /api/notebooks/queue/{job_id}（串行执行，auto_stop_runtime=False）",
             "env_snapshots": "GET /api/env-snapshots | POST /api/runtimes/{runtime_id}/env-snapshots | POST /api/env-snapshots/{id}/restore | GET /api/env-snapshots/{id}/download | DELETE /api/env-snapshots/{id}",
             "account_health": "GET /api/accounts/health-matrix（账号健康分 + 24h × 区域成功率热力图）",
             "model_gateway": "POST /v1/chat/completions（stream=true 返回 SSE data: [DONE]，响应头 X-Devil-Gateway-Mode: local_fallback）| PATCH /api/settings gateway_require_api_key=true 后需 Authorization: Bearer sk-devil-colab-...；GET/POST/DELETE /api/gateway/keys",
@@ -270,15 +267,9 @@ def get_llms_txt() -> str:
         f"### 已导入 Notebook (.ipynb)\n{nb_lines}\n\n"
         f"### 当前在线计费 GPU\n{rt_lines}\n\n"
         f"## 2. 推荐 AI 调用方式\n\n"
-        f"### 方式 A：MCP Server（最推荐）\n"
+        f"### 方式 A：MCP Server（最推荐，共 {m['tool_count']} 个工具）\n"
         f"启动命令：`{sys.executable} \"{root / 'backend' / 'mcp_server.py'}\"`\n"
-        f"核心工具：`colab_status`, `colab_list_accounts`, `colab_sync_accounts`, `colab_list_notebooks`, "
-        f"`colab_import_notebook`, `colab_get_notebook_detail`, `colab_update_notebook_params`, "
-        f"`colab_push_notebook_to_drive`, `colab_run_notebook`, `colab_race_gpu`, `colab_race_presets`, `colab_cu_batches`, "
-        f"`colab_manage_proxies`, `colab_manage_runtimes`, `colab_workbench`, `colab_drive`, `colab_models_and_gateway`, `colab_ledger`。\n\n"
-        f"新增工具：`colab_runtime_ports`（多端口转发/探活/链路诊断）、`colab_notebook_presets`（参数预设 CRUD/应用）、"
-        f"`colab_notebook_queue`（串行队列，auto_stop_runtime=False）、`colab_env_snapshots`（环境快照）、"
-        f"`colab_account_health`（账号健康矩阵 + 24h × 区域热力图）、`colab_local_api`（自动附带 data/.access_token）。\n\n"
+        f"{render_tools_markdown()}\n\n"
         f"### 方式 B：统一 JSON CLI（零配置）\n"
         + "\n".join(f"- `{cmd}`" for cmd in m["cli_examples"])
         + "\n\n## 3. 算力卡保活与安全铁律\n"
@@ -290,7 +281,7 @@ def get_llms_txt() -> str:
         "- 多端口转发：`GET /api/runtimes/forwards`；`POST /api/runtimes/{runtime_id}/forward` Body `{local_port, remote_port}`；`DELETE /api/runtimes/{runtime_id}/forward?remote_port=8188`（不传则停全部）。\n"
         "- 多端口探活：`GET /api/runtimes/{runtime_id}/probe-ports?ports=8188,8888,6006`。\n"
         "- 链路诊断：`GET /api/runtimes/{runtime_id}/diagnose?remote_port=8188`（本地 mihomo → Google API → Colab 代理 → 远端端口逐跳结果）。\n"
-        "- Notebook 参数预设：`GET/POST /api/notebooks/{notebook_id}/presets`，`POST /api/notebooks/{notebook_id}/presets/{preset_id}/apply`，`DELETE /api/notebooks/presets/{preset_id}`；串行队列 `GET/POST /api/notebooks/queue`（`runtime_id` + `items:[{notebook_id, preset_id?, cell_indices?}]`），队列始终 `auto_stop_runtime=False`。\n"
+        "- Notebook 参数预设：`GET/POST /api/notebooks/{notebook_id}/presets`，`POST /api/notebooks/{notebook_id}/presets/{preset_id}/preview`（只读预览差异），`POST /api/notebooks/{notebook_id}/presets/{preset_id}/apply`（支持 `expected_revision` 防并发 409），`DELETE /api/notebooks/presets/{preset_id}`；串行队列 `GET/POST /api/notebooks/queue`、`POST /api/notebooks/queue/preflight`（只读整队检查）、`GET /api/notebooks/queue/{job_id}/report`（脱敏排障报告），队列始终 `auto_stop_runtime=False`。\n"
         "- 环境快照：`GET /api/env-snapshots`，`POST /api/runtimes/{runtime_id}/env-snapshots` Body `{name, include_paths?}`，`POST /api/env-snapshots/{id}/restore` Body `{target_runtime_id}`，`GET /api/env-snapshots/{id}/download`，`DELETE /api/env-snapshots/{id}`。\n"
         "- 账号健康矩阵：`GET /api/accounts/health-matrix`（健康分/限流/失败率/OAuth 剩余天数/建议 + 24h × 区域热力图 top5 与最佳时段）。\n"
         "- 统一网关：`POST /v1/chat/completions`（`stream=true` 逐行 SSE，最后 `data: [DONE]`，响应头 `X-Devil-Gateway-Mode: local_fallback`）；开启 `gateway_require_api_key=true` 后需 `Authorization: Bearer sk-devil-colab-...`（错 Key 401 / 禁用 Key 403 / 超月配额 429 / 超 RPM 429），密钥管理 `GET/POST /api/gateway/keys`、`DELETE /api/gateway/keys/{key_id}`。\n"

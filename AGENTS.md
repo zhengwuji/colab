@@ -4,7 +4,7 @@
 
 ## AI 快捷操作入口（优先使用）
 
-1. **MCP Server**：`python backend/mcp_server.py`（stdio 模式，暴露 14 个高阶工具，覆盖账号、同步 CU、`.ipynb` 导入/改参/推送 Drive/云端内核实时流式执行、并发抢卡、代理池、显卡止损与账本审计）。
+1. **MCP Server**：`python backend/mcp_server.py`（stdio 模式，工具名称、说明与副作用标签以 `backend/tool_catalog.py` 及 `/api/ai-manifest` 的 `tools` / `tool_count` 为单一真相源）。
 2. **统一 JSON CLI**：`python cli.py <status|accounts|nb|proxies|runtime|vram-calc|ledger>`（所有命令返回结构化 UTF-8 JSON）。
 3. **实时 AI 自发现手册**：服务运行后访问 `http://127.0.0.1:8765/llms.txt` 与 `http://127.0.0.1:8765/api/ai-manifest`。
 4. **启停脚本**：`start.bat`（GBK 编码，就绪后自动开浏览器）、`stop.bat`（清理 8765 端口）。

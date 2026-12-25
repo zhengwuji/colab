@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from ..database import db_cursor, local_hm, rows_to_dicts
 from ..notebook_manager import (
+    ParamValueError,
     _resolve_stored_notebook_path,
     export_notebook_to_recipe,
     load_notebook_detail,
@@ -109,6 +110,8 @@ def patch_params(notebook_id: str, req: UpdateParamsRequest) -> dict[str, Any]:
         return {"notebook": detail, "changed_count": detail.get("changed_count", 0)}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ParamValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"保存参数失败：{exc}") from exc
 

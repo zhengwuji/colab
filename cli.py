@@ -145,14 +145,7 @@ async def _run(args: argparse.Namespace) -> int:
                 for c in detail["cells"]:
                     for p in c.get("params", []):
                         if p["name"] == k:
-                            cast_v: Any = v
-                            if p["type"] == "boolean":
-                                cast_v = v.lower() in ("1", "true", "yes", "on")
-                            elif p["type"] == "integer":
-                                cast_v = int(v)
-                            elif p["type"] == "number":
-                                cast_v = float(v)
-                            updates.append({"cell_index": c["index"], "name": k, "value": cast_v})
+                            updates.append({"cell_index": c["index"], "name": k, "value": v})
             res = update_notebook_params(args.notebook_id, updates)
             return _out({"changed_count": res.get("changed_count", 0), "notebook_id": args.notebook_id})
         if args.sub == "push":

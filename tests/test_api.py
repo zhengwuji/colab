@@ -824,3 +824,451 @@ def test_backup_prune_and_manual_alert_check():
                 "/api/settings",
                 json={"updates": {"desktop_notify_enabled": "true", "alert_low_cu_threshold": "50"}},
             )
+
+
+def test_t01_ledger_filtered_export_and_full_account_options():
+    """T01: /api/ledger/export respects account_alias & gpu_tier; CSV matches JSON; keeps BOM & all_accounts."""
+    import csv
+    import io
+    from urllib.parse import quote
+    from backend.database import db_cursor, utc_now_iso
+
+    with TestClient(app) as client:
+        with db_cursor() as cur:
+            cur.execute("DELETE FROM ledger_entries")
+            now = utc_now_iso()
+            rows = [
+                ("2026-12-20", 1, "acc_a1", "A1", "T4", 2.0, 60.0, 1.0, 5.0, 1000, 0, "t1", now),
+                ("2026-12-20", 2, "acc_a1", "A1", "L4", 3.0, 60.0, 2.0, 8.0, 2000, 0, "t2", now),
+                ("2026-12-20", 3, "acc_a2", "A2", "T4", 7.0, 60.0, 4.0, 15.0, 3000, 0, "t3", now),
+                ("2026-12-20", 4, "acc_sp", "Team+A 1", "T4", 1.5, 30.0, 0.8, 3.0, 500, 0, "special", now),
+            ]
+            cur.executemany(
+                """
+                INSERT INTO ledger_entries (
+                    utc_date, utc_hour, account_id, account_alias, gpu_tier, cu_used, duration_minutes,
+                    cost_cny, commercial_equiv_cny, tokens_served, videos_generated, note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+        # Combined filter A1 + T4 -> 2 CU; all_accounts still lists A1, A2, Team+A 1
+        j_combo = client.get("/api/ledger/export?fmt=json&account_alias=A1&gpu_tier=T4").json()
+        assert j_combo["summary"]["total_cu"] == 2.0
+        assert len(j_combo["entries"]) == 1
+        all_aliases = {a["account_alias"] for a in j_combo["all_accounts"]}
+        assert {"A1", "A2", "Team+A 1"}.issubset(all_aliases)
+
+        # Single account A1 -> 5 CU
+        j_a1 = client.get("/api/ledger/export?fmt=json&account_alias=A1").json()
+        assert j_a1["summary"]["total_cu"] == 5.0
+
+        # Unfiltered -> 13.5 CU (2+3+7+1.5)
+        j_all = client.get("/api/ledger/export?fmt=json").json()
+        assert j_all["summary"]["total_cu"] == 13.5
+
+        # CSV matches JSON entries & preserves UTF-8 BOM + filename
+        csv_resp = client.get("/api/ledger/export?fmt=csv&account_alias=A1&gpu_tier=T4")
+        assert csv_resp.status_code == 200
+        assert "devil_colab_ledger.csv" in csv_resp.headers.get("content-disposition", "")
+        assert csv_resp.text.startswith("\ufeff")
+        csv_rows = list(csv.reader(io.StringIO(csv_resp.text.lstrip("\ufeff"))))
+        assert len(csv_rows) == 2
+        assert csv_rows[1][2] == "A1" and csv_rows[1][3] == "T4" and float(csv_rows[1][4]) == 2.0
+
+        # Empty result has header only
+        empty_resp = client.get("/api/ledger/export?fmt=csv&account_alias=NO_SUCH_ACC")
+        empty_rows = list(csv.reader(io.StringIO(empty_resp.text.lstrip("\ufeff"))))
+        assert len(empty_rows) == 1
+
+        # Special alias containing '+' and space
+        enc = quote("Team+A 1", safe="")
+        j_special = client.get(f"/api/ledger/export?fmt=json&account_alias={enc}").json()
+        assert j_special["summary"]["total_cu"] == 1.5
+        assert j_special["entries"][0]["account_alias"] == "Team+A 1"
+
+
+def test_t02_param_coercion_and_atomic_validation(tmp_path: Path):
+    """T02: boolean/integer/string coercion, atomic batch rejection, 422 without leaking raw value."""
+    import json
+    import pytest
+    from backend.notebook_manager import ParamValueError, update_notebook_params
+
+    nb_dict = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": [
+                    'USE_CACHE = True  #@param {type:"boolean"}  # keep-note\r\n',
+                    'PORT = 8188  #@param {type:"integer"}\n',
+                    'LABEL = "init"  #@param {type:"string"}\n',
+                ],
+                "outputs": [],
+            },
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": ['UNTOUCHED = "ok"\n'],
+                "outputs": [],
+            },
+        ],
+    }
+    raw_src = json.dumps(nb_dict, ensure_ascii=False).encode("utf-8")
+    src_file = tmp_path / "t02_origin.ipynb"
+    src_file.write_bytes(raw_src)
+
+    with TestClient(app) as client:
+        imp = client.post("/api/notebooks/import-path", json={"file_path": str(src_file)})
+        assert imp.status_code == 200, imp.text
+        nb_id = imp.json()["notebook"]["id"]
+        stored_fp = Path(imp.json()["notebook"]["stored_path"])
+
+        # Direct call & boolean truthy/falsy matrix
+        for raw_val, expected in [
+            (False, False),
+            ("false", False),
+            ("False", False),
+            (" 0 ", False),
+            (True, True),
+            (1, True),
+            ("true", True),
+        ]:
+            res = update_notebook_params(nb_id, [{"cell_index": 0, "name": "USE_CACHE", "value": raw_val}])
+            params = {p["name"]: p["value"] for p in res["cells"][0]["params"]}
+            assert params["USE_CACHE"] is expected, (raw_val, params["USE_CACHE"])
+
+        # Preserves comment and CRLF line ending
+        stored_nb = json.loads(stored_fp.read_text(encoding="utf-8"))
+        assert "# keep-note\r\n" in stored_nb["cells"][0]["source"][0]
+        assert stored_nb["cells"][1]["source"] == ['UNTOUCHED = "ok"\n']
+
+        # String param "false" stays a string
+        r_str = client.patch(
+            f"/api/notebooks/{nb_id}/params",
+            json={"updates": [{"cell_index": 0, "name": "LABEL", "value": "false"}]},
+        )
+        assert r_str.status_code == 200
+        str_val = {p["name"]: p["value"] for p in r_str.json()["notebook"]["cells"][0]["params"]}["LABEL"]
+        assert str_val == "false" and isinstance(str_val, str)
+
+        # Invalid batch with "maybe" -> 422, mentions cell & name, omits raw value, bytes unchanged
+        before_bytes = stored_fp.read_bytes()
+        bad_secret = "maybe_secret_marker_9981"
+        r_bad = client.patch(
+            f"/api/notebooks/{nb_id}/params",
+            json={
+                "updates": [
+                    {"cell_index": 0, "name": "PORT", "value": 9000},
+                    {"cell_index": 0, "name": "USE_CACHE", "value": bad_secret},
+                ]
+            },
+        )
+        assert r_bad.status_code == 422, r_bad.text
+        detail = r_bad.json()["detail"]
+        assert "0" in detail and "USE_CACHE" in detail
+        assert bad_secret not in detail
+        assert stored_fp.read_bytes() == before_bytes
+        assert src_file.read_bytes() == raw_src
+
+        # Integer rejects bool and float decimals
+        for bad_int in (True, 3.5, "3.5"):
+            r_int = client.patch(
+                f"/api/notebooks/{nb_id}/params",
+                json={"updates": [{"cell_index": 0, "name": "PORT", "value": bad_int}]},
+            )
+            assert r_int.status_code == 422, (bad_int, r_int.text)
+            assert stored_fp.read_bytes() == before_bytes
+
+        # Direct call raises ParamValueError
+        with pytest.raises(ParamValueError):
+            update_notebook_params(nb_id, [{"cell_index": 0, "name": "USE_CACHE", "value": "maybe"}])
+
+        # Preset apply with invalid boolean -> 422, copy unchanged
+        pr = client.post(
+            f"/api/notebooks/{nb_id}/presets",
+            json={"name": "bad-bool", "params": [{"cell_index": 0, "name": "USE_CACHE", "value": "maybe"}]},
+        )
+        assert pr.status_code == 200
+        pid = pr.json()["id"]
+        ap = client.post(f"/api/notebooks/{nb_id}/presets/{pid}/apply")
+        assert ap.status_code == 422, ap.text
+        assert stored_fp.read_bytes() == before_bytes
+
+
+def test_t03_tool_catalog_accuracy_and_share_safety():
+    """T03: tool_catalog matches AST & MCP list_tools; manifest preserves cli_path; tools are share-safe."""
+    import ast
+    import asyncio
+    from backend import mcp_server
+    from backend.tool_catalog import diff_tool_names, get_tool_catalog, get_tool_names
+
+    mcp_src = (Path(__file__).resolve().parent.parent / "backend" / "mcp_server.py").read_text(encoding="utf-8")
+    tree = ast.parse(mcp_src)
+    ast_names = [
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any("mcp.tool" in ast.unparse(d) for d in node.decorator_list)
+    ]
+
+    catalog_names = get_tool_names()
+    assert len(catalog_names) == len(set(catalog_names)), "duplicate tool names in catalog"
+    assert diff_tool_names(catalog_names, ast_names) == {
+        "missing_from_catalog": [],
+        "extra_in_catalog": [],
+    }
+
+    # Simulated add/remove reports exact diff
+    sim_diff = diff_tool_names(catalog_names, [*ast_names[:-1], "colab_simulated_new"])
+    assert sim_diff["missing_from_catalog"] == ["colab_simulated_new"]
+    assert sim_diff["extra_in_catalog"] == [ast_names[-1]]
+
+    # Verify real MCP registration matches catalog
+    registered = asyncio.run(mcp_server.mcp.list_tools())
+    reg_names = [t.name for t in registered]
+    assert diff_tool_names(catalog_names, reg_names) == {
+        "missing_from_catalog": [],
+        "extra_in_catalog": [],
+    }
+
+    with TestClient(app) as client:
+        manifest = client.get("/api/ai-manifest").json()
+        assert manifest["tool_count"] == len(manifest["tools"]) == len(ast_names)
+        assert "cli_path" in manifest
+        llms = client.get("/llms.txt").text
+        assert f"共 {manifest['tool_count']} 个工具" in llms
+
+        # Share safety: tools field must not leak paths, accounts, credentials, or notebook contents
+        tools_blob = repr(get_tool_catalog())
+        for forbidden in ("F:\\", "C:\\", "encrypted_token", "sk-devil", "@gmail.com", "devil_colab.db"):
+            assert forbidden not in tools_blob
+
+
+def test_t04_preset_preview_masking_and_revision_conflict(tmp_path: Path):
+    """T04: read-only preview, ambiguity detection, value whitelist masking, 409 on stale revision."""
+    import json
+
+    nb_dict = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": [
+                    'PORT = 8188  #@param {type:"integer"}\n',
+                    'API_KEY = "old_secret_123"  #@param {type:"string"}\n',
+                    'CUSTOM_NOTE = "private_old"  #@param {type:"string"}\n',
+                ],
+                "outputs": [],
+            },
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": [
+                    'PORT = 7860  #@param {type:"integer"}\n',
+                ],
+                "outputs": [],
+            },
+        ],
+    }
+    src = tmp_path / "t04.ipynb"
+    src.write_text(json.dumps(nb_dict, ensure_ascii=False), encoding="utf-8")
+
+    with TestClient(app) as client:
+        nb_id = client.post("/api/notebooks/import-path", json={"file_path": str(src)}).json()["notebook"]["id"]
+        stored_fp = Path(client.get(f"/api/notebooks/{nb_id}").json()["notebook"]["stored_path"])
+        orig_bytes = stored_fp.read_bytes()
+
+        # Ambiguous PORT without cell_index
+        p_amb = client.post(
+            f"/api/notebooks/{nb_id}/presets",
+            json={"name": "amb", "params": {"PORT": 9000}},
+        ).json()
+        prev_amb = client.post(f"/api/notebooks/{nb_id}/presets/{p_amb['id']}/preview").json()
+        assert prev_amb["can_apply"] is False
+        assert prev_amb["ambiguous_count"] == 1
+        assert prev_amb["ambiguous"][0]["cell_indices"] == [0, 1]
+        assert stored_fp.read_bytes() == orig_bytes
+
+        # Targeted update with whitelisted PORT + secret API_KEY + non-whitelisted CUSTOM_NOTE + unchanged PORT=7860
+        p_ok = client.post(
+            f"/api/notebooks/{nb_id}/presets",
+            json={
+                "name": "ok",
+                "params": [
+                    {"cell_index": 0, "name": "PORT", "value": 8189},
+                    {"cell_index": 1, "name": "PORT", "value": 7860},
+                    {"cell_index": 0, "name": "API_KEY", "value": "new_secret_999"},
+                    {"cell_index": 0, "name": "CUSTOM_NOTE", "value": "private_new"},
+                ],
+            },
+        ).json()
+        prev = client.post(f"/api/notebooks/{nb_id}/presets/{p_ok['id']}/preview")
+        assert prev.status_code == 200
+        pd = prev.json()
+        assert pd["can_apply"] is True
+        assert pd["changed_count"] == 3 and pd["unchanged_count"] == 1
+        assert stored_fp.read_bytes() == orig_bytes
+
+        by_name = {c["name"]: c for c in pd["changes"]}
+        assert by_name["PORT"]["value_hidden"] is False
+        assert by_name["PORT"]["old_value"] == 8188 and by_name["PORT"]["new_value"] == 8189
+        assert by_name["API_KEY"]["value_hidden"] is True and "new_value" not in by_name["API_KEY"]
+        assert by_name["CUSTOM_NOTE"]["value_hidden"] is True and "new_value" not in by_name["CUSTOM_NOTE"]
+        raw_prev = prev.text
+        assert "new_secret_999" not in raw_prev and "old_secret_123" not in raw_prev
+        assert "private_new" not in raw_prev and "private_old" not in raw_prev
+
+        # Concurrent modification -> 409 conflict
+        stale_rev = pd["revision"]
+        client.patch(
+            f"/api/notebooks/{nb_id}/params",
+            json={"updates": [{"cell_index": 0, "name": "PORT", "value": 8190}]},
+        )
+        conflict = client.post(
+            f"/api/notebooks/{nb_id}/presets/{p_ok['id']}/apply",
+            json={"expected_revision": stale_rev},
+        )
+        assert conflict.status_code == 409, conflict.text
+
+        # Re-preview -> apply -> second preview shows 0 changes
+        prev2 = client.post(f"/api/notebooks/{nb_id}/presets/{p_ok['id']}/preview").json()
+        ap2 = client.post(
+            f"/api/notebooks/{nb_id}/presets/{p_ok['id']}/apply",
+            json={"expected_revision": prev2["revision"]},
+        )
+        assert ap2.status_code == 200, ap2.text
+        prev3 = client.post(f"/api/notebooks/{nb_id}/presets/{p_ok['id']}/preview").json()
+        assert prev3["changed_count"] == 0 and prev3["unchanged_count"] == 4
+
+
+def test_t05_and_t07_queue_preflight_and_anonymized_report(tmp_path: Path):
+    """T05: read-only preflight catches 3rd item PARAM_MISSING & stale plan_revision 409. T07: strict whitelist report."""
+    import json
+    from backend.database import db_cursor, new_id, utc_now_iso
+
+    nb_dict = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": ['PORT = 8188  #@param {type:"integer"}\n'],
+                "outputs": [],
+            }
+        ],
+    }
+    src = tmp_path / "t05.ipynb"
+    src.write_text(json.dumps(nb_dict, ensure_ascii=False), encoding="utf-8")
+
+    with TestClient(app) as client:
+        nb_id = client.post("/api/notebooks/import-path", json={"file_path": str(src)}).json()["notebook"]["id"]
+        stored_fp = Path(client.get(f"/api/notebooks/{nb_id}").json()["notebook"]["stored_path"])
+        orig_bytes = stored_fp.read_bytes()
+
+        rt_id = client.get("/api/runtimes").json()["runtimes"][0]["id"]
+        p_ok = client.post(f"/api/notebooks/{nb_id}/presets", json={"name": "ok", "params": {"PORT": 8189}}).json()
+        p_bad = client.post(f"/api/notebooks/{nb_id}/presets", json={"name": "missing", "params": {"NO_SUCH_PARAM": 1}}).json()
+
+        before_jobs = client.get("/api/notebooks/queue").json()["total"]
+        pf = client.post(
+            "/api/notebooks/queue/preflight",
+            json={
+                "runtime_id": rt_id,
+                "items": [
+                    {"notebook_id": nb_id, "preset_id": p_ok["id"]},
+                    {"notebook_id": nb_id},
+                    {"notebook_id": nb_id, "preset_id": p_bad["id"]},
+                ],
+            },
+        )
+        assert pf.status_code == 200, pf.text
+        pfd = pf.json()
+        assert pfd["ok"] is False
+        assert any(i["index"] == 2 and i["code"] == "PARAM_MISSING" and i["field"] == "NO_SUCH_PARAM" for i in pfd["issues"])
+        # Strictly read-only: no job created, no copy bytes touched
+        assert client.get("/api/notebooks/queue").json()["total"] == before_jobs
+        assert stored_fp.read_bytes() == orig_bytes
+
+        # Valid preflight -> modify preset -> enqueue with old plan_revision returns 409
+        pf_ok = client.post(
+            "/api/notebooks/queue/preflight",
+            json={"runtime_id": rt_id, "items": [{"notebook_id": nb_id, "preset_id": p_ok["id"]}]},
+        ).json()
+        assert pf_ok["ok"] is True
+        old_plan_rev = pf_ok["plan_revision"]
+        client.post(
+            f"/api/notebooks/{nb_id}/presets",
+            json={"preset_id": p_ok["id"], "name": "ok", "params": {"PORT": 8199}},
+        )
+        stale_enq = client.post(
+            "/api/notebooks/queue",
+            json={
+                "runtime_id": rt_id,
+                "items": [{"notebook_id": nb_id, "preset_id": p_ok["id"]}],
+                "plan_revision": old_plan_rev,
+            },
+        )
+        assert stale_enq.status_code == 409, stale_enq.text
+
+        # T07: Missing job -> 404
+        assert client.get("/api/notebooks/queue/nbq_does_not_exist/report").status_code == 404
+
+        # T07: Insert job containing fake secret, email, and path; verify neither JSON nor Markdown leaks them
+        fake_secret = "FAKE_SK_987654321_XYZ"
+        fake_email = "leaktest@example.invalid"
+        fake_path = r"C:\Users\SecretUser\private.ipynb"
+        job_id = new_id("nbq")
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO notebook_queue_jobs (
+                    id, runtime_id, status, items_json, current_index,
+                    auto_zip_outputs, notify_on_step, results_json,
+                    created_at, started_at, finished_at
+                ) VALUES (?, ?, 'failed', ?, 1, 0, 0, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    rt_id,
+                    json.dumps(
+                        [
+                            {"notebook_id": nb_id, "name": f"step1 {fake_secret}"},
+                            {"notebook_id": "nb_other", "name": f"step2 {fake_email}"},
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        [
+                            {"index": 0, "notebook_id": nb_id, "name": fake_path, "status": "completed", "elapsed_sec": 1.2, "exec_mode": "dry_run"},
+                            {"index": 1, "notebook_id": "nb_other", "name": fake_secret, "status": "failed", "elapsed_sec": 0.4, "exec_mode": "dry_run", "error": f"boom {fake_email} {fake_path}"},
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    utc_now_iso(),
+                    utc_now_iso(),
+                    utc_now_iso(),
+                ),
+            )
+
+        before_state = client.get("/api/notebooks/queue").json()["counts"]
+        rep = client.get(f"/api/notebooks/queue/{job_id}/report")
+        assert rep.status_code == 200, rep.text
+        rd = rep.json()
+        assert rd["steps"][0]["notebook_alias"] == "NB-01"
+        assert rd["steps"][1]["notebook_alias"] == "NB-02"
+        assert rd["steps"][1]["error_code"] == "UNKNOWN"
+        rep_text = rep.text
+        for secret_val in (fake_secret, fake_email, fake_path):
+            assert secret_val not in rep_text
+            assert secret_val not in rd["markdown"]
+        assert client.get("/api/notebooks/queue").json()["counts"] == before_state

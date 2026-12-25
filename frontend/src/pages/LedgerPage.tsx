@@ -1,6 +1,14 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, PiggyBank, ReceiptText } from 'lucide-react';
 import { apiFetch } from '../api';
+
+interface LedgerAccountSummary {
+  account_alias: string;
+  cu_used: number;
+  cost_cny: number;
+  saved_cny: number;
+  minutes: number;
+}
 
 interface LedgerPayload {
   summary: {
@@ -15,7 +23,9 @@ interface LedgerPayload {
     cost_per_million_tokens_cny: number;
     cost_per_video_cny: number;
   };
-  by_account: Array<{ account_alias: string; cu_used: number; cost_cny: number; saved_cny: number; minutes: number }>;
+  by_account: LedgerAccountSummary[];
+  all_accounts?: LedgerAccountSummary[];
+  all_gpu_tiers?: string[];
   entries: Array<{
     id: number;
     utc_date: string;
@@ -32,29 +42,68 @@ interface LedgerPayload {
   }>;
 }
 
+function buildLedgerQuery(accountAlias: string, gpuTier: string, fmt?: 'csv' | 'json'): string {
+  const qs = new URLSearchParams();
+  if (fmt) qs.set('fmt', fmt);
+  if (accountAlias) qs.set('account_alias', accountAlias);
+  if (gpuTier) qs.set('gpu_tier', gpuTier);
+  const raw = qs.toString();
+  return raw ? `?${raw}` : '';
+}
+
+function formatScopeLabel(accountAlias: string, gpuTier: string): string {
+  const parts: string[] = [];
+  if (accountAlias) parts.push(accountAlias);
+  if (gpuTier) parts.push(gpuTier);
+  return parts.length > 0 ? parts.join(' · ') : '全部';
+}
+
 export const LedgerPage: React.FC<{ onToast: (msg: string, tone?: 'ok' | 'err') => void }> = ({ onToast }) => {
   const [data, setData] = useState<LedgerPayload | null>(null);
   const [accFilter, setAccFilter] = useState('');
+  const [gpuFilter, setGpuFilter] = useState('');
+  const [appliedFilter, setAppliedFilter] = useState({ account_alias: '', gpu_tier: '' });
+  const [loading, setLoading] = useState(false);
+  const reqSeqRef = useRef(0);
 
-  const load = useCallback(async () => {
-    try {
-      const q = accFilter ? `?account_alias=${encodeURIComponent(accFilter)}` : '';
-      const res = await apiFetch<LedgerPayload>(`/api/ledger${q}`);
-      setData(res);
-    } catch (e) {
-      onToast((e as Error).message, 'err');
-    }
-  }, [accFilter, onToast]);
+  const load = useCallback(
+    async (targetAcc: string, targetGpu: string) => {
+      const seq = ++reqSeqRef.current;
+      setLoading(true);
+      try {
+        const res = await apiFetch<LedgerPayload>(`/api/ledger${buildLedgerQuery(targetAcc, targetGpu)}`);
+        if (seq !== reqSeqRef.current) return;
+        setData(res);
+        setAppliedFilter({ account_alias: targetAcc, gpu_tier: targetGpu });
+      } catch (e) {
+        if (seq !== reqSeqRef.current) return;
+        onToast((e as Error).message, 'err');
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [onToast],
+  );
 
   useEffect(() => {
-    load();
-  }, [load]);
+    load(accFilter, gpuFilter);
+  }, [accFilter, gpuFilter, load]);
 
   if (!data) {
     return <div className="p-8 text-center text-sm text-[var(--text-muted)]">正在加载算力账本审计...</div>;
   }
 
   const { summary, by_account, entries } = data;
+  const accountOptions = data.all_accounts ?? by_account;
+  const gpuOptions = data.all_gpu_tiers ?? [];
+  const scopeLabel = formatScopeLabel(appliedFilter.account_alias, appliedFilter.gpu_tier);
+  const csvHref = `/api/ledger/export${buildLedgerQuery(appliedFilter.account_alias, appliedFilter.gpu_tier, 'csv')}`;
+  const jsonHref = `/api/ledger/export${buildLedgerQuery(appliedFilter.account_alias, appliedFilter.gpu_tier, 'json')}`;
+  const exportBtnCls = `inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] no-underline text-[var(--text-primary)] ${
+    loading ? 'opacity-50 pointer-events-none cursor-not-allowed' : 'hover:border-[var(--border-strong)]'
+  }`;
 
   return (
     <div className="space-y-5">
@@ -103,7 +152,7 @@ export const LedgerPage: React.FC<{ onToast: (msg: string, tone?: 'ok' | 'err') 
           >
             全部
           </button>
-          {by_account.map((a) => (
+          {accountOptions.map((a) => (
             <button
               key={a.account_alias}
               type="button"
@@ -115,20 +164,57 @@ export const LedgerPage: React.FC<{ onToast: (msg: string, tone?: 'ok' | 'err') 
               {a.account_alias} ({a.cu_used} CU · ¥{a.cost_cny})
             </button>
           ))}
+          {gpuOptions.length > 0 && (
+            <>
+              <span className="font-semibold ml-2">显卡：</span>
+              <button
+                type="button"
+                onClick={() => setGpuFilter('')}
+                className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                  gpuFilter === '' ? 'border-blue-500 bg-blue-500/10 text-blue-600 font-semibold' : 'border-[var(--border-subtle)]'
+                }`}
+              >
+                全部显卡
+              </button>
+              {gpuOptions.map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => setGpuFilter(g)}
+                  className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                    gpuFilter === g ? 'border-blue-500 bg-blue-500/10 text-blue-600 font-semibold' : 'border-[var(--border-subtle)]'
+                  }`}
+                >
+                  {g}
+                </button>
+              ))}
+            </>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[var(--text-muted)]" data-testid="ledger-export-scope">
+            {loading ? `切换筛选中（导出保留：${scopeLabel}）` : `导出范围：${scopeLabel}`}
+          </span>
           <a
-            href="/api/ledger/export?fmt=csv"
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] hover:border-[var(--border-strong)] no-underline text-[var(--text-primary)]"
+            href={csvHref}
+            aria-disabled={loading}
+            onClick={(e) => {
+              if (loading) e.preventDefault();
+            }}
+            className={exportBtnCls}
           >
-            <Download className="w-3.5 h-3.5" /> 导出 CSV 账单
+            <Download className="w-3.5 h-3.5" /> 导出 CSV（{scopeLabel}）
           </a>
           <a
-            href="/api/ledger/export?fmt=json"
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] hover:border-[var(--border-strong)] no-underline text-[var(--text-primary)]"
+            href={jsonHref}
+            aria-disabled={loading}
+            onClick={(e) => {
+              if (loading) e.preventDefault();
+            }}
+            className={exportBtnCls}
           >
-            <Download className="w-3.5 h-3.5" /> 导出 JSON
+            <Download className="w-3.5 h-3.5" /> 导出 JSON（{scopeLabel}）
           </a>
         </div>
       </div>

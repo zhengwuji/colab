@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import math
 import os
 import re
 import sys
@@ -26,7 +27,158 @@ from .database import db_cursor, get_setting, local_hm, new_id, rows_to_dicts, u
 from .security import decrypt_secret, encrypt_secret
 
 _PARAM_LINE_RE = re.compile(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*#@param\s*(.*)$")
+_PARAM_REWRITE_RE = re.compile(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.+?)(\s*#@param.*)$")
+_EXPLICIT_PARAM_TYPE_RE = re.compile(r"""["']?type["']?\s*:\s*["']?(boolean|integer|number|raw|string)["']?""", re.IGNORECASE)
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 _TITLE_LINE_RE = re.compile(r"^\s*#@title\s*(.+?)\s*$")
+
+
+class ParamValueError(ValueError):
+    """Raised when a #@param value fails declared-type validation (never echoes raw value)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cell_index: int | None = None,
+        name: str = "",
+        expected_type: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.cell_index = cell_index
+        self.name = name
+        self.expected_type = expected_type
+
+
+def infer_declared_param_type(raw_spec: str, old_value_raw: str = "") -> str:
+    """Determine declared #@param type; checks boolean declarations first."""
+    spec_str = (raw_spec or "").strip()
+    spec_low = spec_str.lower()
+
+    if spec_str.startswith("["):
+        return "select"
+
+    if spec_str:
+        m = _EXPLICIT_PARAM_TYPE_RE.search(spec_str)
+        if m:
+            return m.group(1).lower()
+        if "boolean" in spec_low:
+            return "boolean"
+        if "integer" in spec_low:
+            return "integer"
+        if "number" in spec_low:
+            return "number"
+        if "raw" in spec_low:
+            return "raw"
+        return "string"
+
+    raw_val = (old_value_raw or "").strip()
+    if raw_val:
+        try:
+            parsed = ast.literal_eval(raw_val)
+            if isinstance(parsed, bool):
+                return "boolean"
+            if isinstance(parsed, int):
+                return "integer"
+            if isinstance(parsed, float):
+                return "number"
+        except Exception:
+            pass
+    return "string"
+
+
+def coerce_param_value(
+    raw_spec: str,
+    value: Any,
+    *,
+    old_value_raw: str = "",
+    cell_index: int | None = None,
+    name: str = "",
+) -> tuple[str, Any]:
+    """Validate and convert a #@param value according to its declared type.
+
+    Returns ``(python_literal, normalized_value)``. Raises ``ParamValueError``
+    referencing cell index and parameter name while omitting the raw value.
+    """
+    expected = infer_declared_param_type(raw_spec, old_value_raw=old_value_raw)
+    if cell_index is not None and name:
+        loc = f"第 {cell_index} 格参数 {name}"
+    elif name:
+        loc = f"参数 {name}"
+    else:
+        loc = "参数"
+
+    if expected == "boolean":
+        if isinstance(value, bool):
+            return ("True" if value else "False", value)
+        if isinstance(value, int) and value in (0, 1):
+            bval = bool(value)
+            return ("True" if bval else "False", bval)
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("true", "1"):
+                return ("True", True)
+            if norm in ("false", "0"):
+                return ("False", False)
+        raise ParamValueError(
+            f"{loc} 需要布尔值（仅接受 true/false 或 0/1）",
+            cell_index=cell_index,
+            name=name,
+            expected_type="boolean",
+        )
+
+    if expected == "integer":
+        if isinstance(value, bool) or isinstance(value, float):
+            raise ParamValueError(
+                f"{loc} 需要整数值（不接受布尔值或小数）",
+                cell_index=cell_index,
+                name=name,
+                expected_type="integer",
+            )
+        if isinstance(value, int):
+            return (str(value), value)
+        if isinstance(value, str):
+            norm = value.strip()
+            if _INT_STR_RE.fullmatch(norm):
+                iv = int(norm)
+                return (str(iv), iv)
+        raise ParamValueError(
+            f"{loc} 需要整数值（不接受布尔值或小数）",
+            cell_index=cell_index,
+            name=name,
+            expected_type="integer",
+        )
+
+    if expected == "number":
+        if isinstance(value, bool):
+            raise ParamValueError(
+                f"{loc} 需要数值（不接受布尔值）",
+                cell_index=cell_index,
+                name=name,
+                expected_type="number",
+            )
+        if isinstance(value, (int, float)):
+            fv = float(value)
+            if math.isfinite(fv):
+                return (str(fv), fv)
+        if isinstance(value, str):
+            norm = value.strip()
+            if norm:
+                try:
+                    fv = float(norm)
+                    if math.isfinite(fv):
+                        return (str(fv), fv)
+                except ValueError:
+                    pass
+        raise ParamValueError(
+            f"{loc} 需要有限数值",
+            cell_index=cell_index,
+            name=name,
+            expected_type="number",
+        )
+
+    sval = str(value)
+    return (repr(sval), sval)
 _PORT_RE = re.compile(r"(?:PORT\s*=\s*(\d{3,5})|--port\s+(\d{3,5}))")
 _SECRET_NAME_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "COOKIE", "AUTH")
 
@@ -70,18 +222,21 @@ def _parse_param_spec(name: str, raw_value: str, raw_spec: str) -> dict[str, Any
         low = spec_str.lower()
         if "boolean" in low:
             param_type = "boolean"
-            parsed_val = bool(parsed_val)
+            try:
+                _, parsed_val = coerce_param_value(spec_str, parsed_val, old_value_raw=raw_value, name=name)
+            except ParamValueError:
+                parsed_val = False
         elif "integer" in low:
             param_type = "integer"
             try:
-                parsed_val = int(parsed_val)
-            except Exception:
+                _, parsed_val = coerce_param_value(spec_str, parsed_val, old_value_raw=raw_value, name=name)
+            except ParamValueError:
                 parsed_val = 0
         elif "number" in low:
             param_type = "number"
             try:
-                parsed_val = float(parsed_val)
-            except Exception:
+                _, parsed_val = coerce_param_value(spec_str, parsed_val, old_value_raw=raw_value, name=name)
+            except ParamValueError:
                 parsed_val = 0.0
         elif "raw" in low:
             param_type = "raw"
@@ -294,6 +449,79 @@ def _load_raw_cell_sources(stored_path: str) -> dict[int, str]:
     return {idx: _cell_source_text(c) for idx, c in enumerate(nb.get("cells", []))}
 
 
+def _split_line_ending(line: str) -> tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    if line.endswith("\r"):
+        return line[:-1], "\r"
+    return line, ""
+
+
+def build_notebook_param_patch(
+    nb: dict[str, Any],
+    updates: list[dict[str, Any]],
+) -> tuple[dict[int, list[str]], int]:
+    """Validate an entire batch of #@param updates in memory before mutating any cell.
+
+    Returns ``(new_sources_by_cell_index, matched_count)``. Preserves original
+    comments, whitespace around ``#@param``, line endings, and unrelated cells.
+    """
+    cells = nb.get("cells", [])
+    by_cell: dict[int, dict[str, Any]] = {}
+    for item in updates:
+        if not isinstance(item, dict) or "cell_index" not in item or "name" not in item or "value" not in item:
+            raise ParamValueError("参数更新项必须包含 cell_index、name 和 value")
+        cidx = item["cell_index"]
+        if isinstance(cidx, bool) or not isinstance(cidx, int):
+            try:
+                if isinstance(cidx, float) or not _INT_STR_RE.fullmatch(str(cidx).strip()):
+                    raise ValueError
+                cidx = int(str(cidx).strip())
+            except ValueError as exc:
+                raise ParamValueError("参数更新项的 cell_index 必须是整数", name=str(item.get("name") or "")) from exc
+        by_cell.setdefault(cidx, {})[str(item["name"])] = item["value"]
+
+    patched_sources: dict[int, list[str]] = {}
+    matched_count = 0
+
+    for cidx, kv in by_cell.items():
+        if cidx < 0 or cidx >= len(cells):
+            continue
+        cell = cells[cidx]
+        src = _cell_source_text(cell)
+        lines = src.splitlines(keepends=True)
+        new_lines: list[str] = []
+        cell_changed = False
+        for ln in lines:
+            stripped, ending = _split_line_ending(ln)
+            pm = _PARAM_LINE_RE.match(stripped)
+            rm = _PARAM_REWRITE_RE.match(stripped)
+            if pm and rm and pm.group(2) in kv:
+                var_name = pm.group(2)
+                raw_spec = pm.group(4)
+                old_val_raw = rm.group(4)
+                val_literal, _ = coerce_param_value(
+                    raw_spec,
+                    kv[var_name],
+                    old_value_raw=old_val_raw,
+                    cell_index=cidx,
+                    name=var_name,
+                )
+                new_line = f"{rm.group(1)}{var_name}{rm.group(3)}{val_literal}{rm.group(5)}{ending}"
+                new_lines.append(new_line)
+                matched_count += 1
+                if new_line != ln:
+                    cell_changed = True
+            else:
+                new_lines.append(ln)
+        if cell_changed:
+            patched_sources[cidx] = new_lines
+
+    return patched_sources, matched_count
+
+
 def update_notebook_params(notebook_id: str, updates: list[dict[str, Any]]) -> dict[str, Any]:
     """Safely rewrite #@param assignment lines in stored .ipynb copy while preserving all other code & comments."""
     with db_cursor() as cur:
@@ -304,50 +532,19 @@ def update_notebook_params(notebook_id: str, updates: list[dict[str, Any]]) -> d
 
     fp = _resolve_stored_notebook_path(row_d["stored_path"], notebook_id)
     nb = json.loads(fp.read_text(encoding="utf-8"))
-    cells = nb.get("cells", [])
+    patched_sources, changed_count = build_notebook_param_patch(nb, updates)
 
-    by_cell: dict[int, dict[str, Any]] = {}
-    for item in updates:
-        cidx = int(item["cell_index"])
-        by_cell.setdefault(cidx, {})[str(item["name"])] = item["value"]
-
-    changed_count = 0
-    for cidx, kv in by_cell.items():
-        if cidx < 0 or cidx >= len(cells):
-            continue
-        cell = cells[cidx]
-        src = _cell_source_text(cell)
-        lines = src.splitlines(keepends=True)
-        new_lines: list[str] = []
-        for ln in lines:
-            ending = "\n" if ln.endswith("\n") else ""
-            stripped = ln.rstrip("\r\n")
-            pm = _PARAM_LINE_RE.match(stripped)
-            if pm and pm.group(2) in kv:
-                indent, var_name, _old_val, raw_spec = pm.group(1), pm.group(2), pm.group(3), pm.group(4)
-                val = kv[var_name]
-                spec_low = raw_spec.lower()
-                if "boolean" in spec_low or isinstance(val, bool):
-                    val_literal = "True" if bool(val) else "False"
-                elif "integer" in spec_low:
-                    val_literal = str(int(val))
-                elif "number" in spec_low:
-                    val_literal = str(float(val))
-                else:
-                    val_literal = repr(str(val))
-                new_lines.append(f"{indent}{var_name} = {val_literal}  #@param {raw_spec}{ending}")
-                changed_count += 1
-            else:
-                new_lines.append(ln)
-        cell["source"] = new_lines
-
-    fp.write_text(json.dumps(nb, ensure_ascii=False, indent=1), encoding="utf-8")
-    now_iso = utc_now_iso()
-    with db_cursor() as cur:
-        cur.execute(
-            "UPDATE notebooks SET size_bytes = ?, updated_at = ? WHERE id = ?",
-            (fp.stat().st_size, now_iso, notebook_id),
-        )
+    if patched_sources:
+        cells = nb.get("cells", [])
+        for cidx, new_lines in patched_sources.items():
+            cells[cidx]["source"] = new_lines
+        fp.write_text(json.dumps(nb, ensure_ascii=False, indent=1), encoding="utf-8")
+        now_iso = utc_now_iso()
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE notebooks SET size_bytes = ?, updated_at = ? WHERE id = ?",
+                (fp.stat().st_size, now_iso, notebook_id),
+            )
     detail = load_notebook_detail(notebook_id)
     detail["changed_count"] = changed_count
     return detail

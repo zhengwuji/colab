@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { BellRing, CheckCircle2, Eye, VolumeX } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BellRing, CheckCircle2, Eye, RefreshCw, VolumeX, WifiOff } from 'lucide-react';
 import { apiFetch } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { Sidebar } from './components/Sidebar';
@@ -37,10 +37,23 @@ export const App: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false);
   const [chartRange, setChartRange] = useState<'24h' | '7d' | '30d'>('30d');
   const [overview, setOverview] = useState<OverviewData | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [overviewUpdatedAt, setOverviewUpdatedAt] = useState<string | null>(null);
+  const [raceLoading, setRaceLoading] = useState(false);
+  const [raceError, setRaceError] = useState<string | null>(null);
+  const [raceUpdatedAt, setRaceUpdatedAt] = useState<string | null>(null);
+  const [sseDisconnected, setSseDisconnected] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [raceRunning, setRaceRunning] = useState(false);
+
+  const overviewSeqRef = useRef(0);
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const raceSeqRef = useRef(0);
+  const ackedTaskIdsRef = useRef<Set<string>>(new Set());
+  const sseWasDownRef = useRef(false);
+  const refreshing = overviewLoading || raceLoading;
 
   // Persistent win alarm state — rings continuously until user manually views/acknowledges the won GPU
   const [winAlert, setWinAlert] = useState<ActiveWinAlert | null>(null);
@@ -111,6 +124,13 @@ export const App: React.FC = () => {
     };
   }, [winAlert, soundEnabled]);
 
+  const applyIncomingWinAlert = useCallback((candidate: ActiveWinAlert) => {
+    if (!candidate.taskId || ackedTaskIdsRef.current.has(candidate.taskId)) {
+      return;
+    }
+    setWinAlert((prev) => (prev?.taskId === candidate.taskId ? prev : candidate));
+  }, []);
+
   const acknowledgeWinAlert = useCallback(
     async (goToWorkbench: boolean) => {
       const current = winAlert;
@@ -118,6 +138,9 @@ export const App: React.FC = () => {
       setWinAlert(null);
       document.title = DEFAULT_TITLE;
       if (!current) return;
+      if (current.taskId && !current.isPreview) {
+        ackedTaskIdsRef.current.add(current.taskId);
+      }
 
       if (!current.isPreview) {
         try {
@@ -137,52 +160,115 @@ export const App: React.FC = () => {
     [winAlert, showToast]
   );
 
-  const fetchOverview = useCallback(async () => {
-    setRefreshing(true);
+  const fetchOverviewOnly = useCallback(async () => {
+    const seq = ++overviewSeqRef.current;
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
+    setOverviewLoading(true);
     try {
-      const [ov, rs] = await Promise.all([
-        apiFetch<OverviewData>(`/api/overview?range=${chartRange}`),
-        apiFetch<{ running: boolean; unacknowledged_wins?: RaceTaskItem[] }>('/api/race/state'),
-      ]);
+      const ov = await apiFetch<OverviewData>(`/api/overview?range=${chartRange}`, {
+        signal: controller.signal,
+      });
+      if (seq !== overviewSeqRef.current) return;
       setOverview(ov);
+      setOverviewError(null);
+      setOverviewUpdatedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+    } catch (e) {
+      if ((e as Error).name === 'AbortError' || seq !== overviewSeqRef.current) return;
+      setOverviewError((e as Error).message || '总览数据刷新失败');
+    } finally {
+      if (seq === overviewSeqRef.current) {
+        setOverviewLoading(false);
+      }
+    }
+  }, [chartRange]);
+
+  const fetchRaceStateOnly = useCallback(async () => {
+    const seq = ++raceSeqRef.current;
+    setRaceLoading(true);
+    try {
+      const rs = await apiFetch<{ running: boolean; unacknowledged_wins?: RaceTaskItem[] }>('/api/race/state');
+      if (seq !== raceSeqRef.current) return;
       setRaceRunning(rs.running);
-      const firstUnacked = rs.unacknowledged_wins?.[0];
+      setRaceError(null);
+      setRaceUpdatedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+      const firstUnacked = (rs.unacknowledged_wins || []).find((w) => !ackedTaskIdsRef.current.has(w.id));
       if (firstUnacked) {
-        setWinAlert((prev) =>
-          prev?.taskId === firstUnacked.id
-            ? prev
-            : {
-                taskId: firstUnacked.id,
-                gpu: firstUnacked.winner_gpu,
-                vramGb: firstUnacked.winner_vram_gb,
-                accountAlias: firstUnacked.winner_account_alias,
-                regionCode: firstUnacked.winner_region_code,
-                regionName: firstUnacked.winner_region_name,
-                runtimeId: firstUnacked.winner_runtime_id,
-              }
-        );
+        applyIncomingWinAlert({
+          taskId: firstUnacked.id,
+          gpu: firstUnacked.winner_gpu,
+          vramGb: firstUnacked.winner_vram_gb,
+          accountAlias: firstUnacked.winner_account_alias,
+          regionCode: firstUnacked.winner_region_code,
+          regionName: firstUnacked.winner_region_name,
+          runtimeId: firstUnacked.winner_runtime_id,
+        });
       }
     } catch (e) {
-      showToast((e as Error).message, 'err');
+      if (seq !== raceSeqRef.current) return;
+      setRaceError((e as Error).message || '抢卡状态刷新失败');
     } finally {
-      setRefreshing(false);
+      if (seq === raceSeqRef.current) {
+        setRaceLoading(false);
+      }
     }
-  }, [chartRange, showToast]);
+  }, [applyIncomingWinAlert]);
+
+  const fetchOverview = useCallback(async () => {
+    await Promise.allSettled([fetchOverviewOnly(), fetchRaceStateOnly()]);
+  }, [fetchOverviewOnly, fetchRaceStateOnly]);
+
+  const fetchOverviewOnlyRef = useRef(fetchOverviewOnly);
+  const fetchRaceStateOnlyRef = useRef(fetchRaceStateOnly);
+  const applyIncomingWinAlertRef = useRef(applyIncomingWinAlert);
 
   useEffect(() => {
-    fetchOverview();
-  }, [fetchOverview]);
+    fetchOverviewOnlyRef.current = fetchOverviewOnly;
+  }, [fetchOverviewOnly]);
 
-  // Global SSE listener so winning a GPU rings the alarm even if user navigated to another page!
+  useEffect(() => {
+    fetchRaceStateOnlyRef.current = fetchRaceStateOnly;
+  }, [fetchRaceStateOnly]);
+
+  useEffect(() => {
+    applyIncomingWinAlertRef.current = applyIncomingWinAlert;
+  }, [applyIncomingWinAlert]);
+
+  useEffect(() => {
+    void fetchOverviewOnly();
+    return () => {
+      overviewAbortRef.current?.abort();
+    };
+  }, [fetchOverviewOnly]);
+
+  useEffect(() => {
+    void fetchRaceStateOnly();
+  }, [fetchRaceStateOnly]);
+
+  // Global SSE listener mounted once; uses refs so switching chartRange never re-subscribes.
   useEffect(() => {
     const es = new EventSource('/api/race/stream');
+    es.onopen = () => {
+      if (sseWasDownRef.current) {
+        sseWasDownRef.current = false;
+        setSseDisconnected(false);
+        void fetchRaceStateOnlyRef.current();
+      } else {
+        setSseDisconnected(false);
+      }
+    };
+    es.onerror = () => {
+      sseWasDownRef.current = true;
+      setSseDisconnected(true);
+    };
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.kind === 'status') {
           setRaceRunning(msg.status === 'running');
           if (msg.status === 'won') {
-            setWinAlert({
+            applyIncomingWinAlertRef.current({
               taskId: msg.task_id || 'won',
               gpu: msg.winner_gpu || 'GPU',
               vramGb: Number(msg.winner_vram_gb || 0),
@@ -191,15 +277,17 @@ export const App: React.FC = () => {
               regionName: msg.winner_region_name || '',
               runtimeId: msg.winner_runtime_id || '',
             });
-            fetchOverview();
+            void fetchOverviewOnlyRef.current();
           }
         }
       } catch {
         // ignore
       }
     };
-    return () => es.close();
-  }, [fetchOverview]);
+    return () => {
+      es.close();
+    };
+  }, []);
 
   // Global Ctrl+K shortcut
   useEffect(() => {
@@ -317,6 +405,47 @@ export const App: React.FC = () => {
                 <VolumeX className="w-4 h-4" /> 我已看到，静音
               </button>
             </div>
+          </div>
+        )}
+
+        {(sseDisconnected || overviewError || raceError) && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="px-6 py-2 bg-amber-500/12 border-b border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex flex-wrap items-center gap-3"
+          >
+            {sseDisconnected && (
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <WifiOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                实时通知连接中断，正在自动重连…（恢复后自动补拉未确认通知）
+              </span>
+            )}
+            {overviewError && (
+              <span className="inline-flex items-center gap-1.5">
+                总览数据刷新失败：{overviewError}
+                {overviewUpdatedAt ? `（保留 ${overviewUpdatedAt} 数据）` : ''}
+                <button
+                  type="button"
+                  onClick={() => void fetchOverviewOnly()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/40 bg-white/70 dark:bg-black/20 hover:bg-white cursor-pointer font-semibold"
+                >
+                  <RefreshCw className="w-3 h-3" /> 重试总览
+                </button>
+              </span>
+            )}
+            {raceError && (
+              <span className="inline-flex items-center gap-1.5">
+                抢卡状态刷新失败：{raceError}
+                {raceUpdatedAt ? `（保留 ${raceUpdatedAt} 状态）` : ''}
+                <button
+                  type="button"
+                  onClick={() => void fetchRaceStateOnly()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/40 bg-white/70 dark:bg-black/20 hover:bg-white cursor-pointer font-semibold"
+                >
+                  <RefreshCw className="w-3 h-3" /> 重试抢卡状态
+                </button>
+              </span>
+            )}
           </div>
         )}
 

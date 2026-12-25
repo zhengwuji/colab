@@ -51,6 +51,26 @@ def get_ledger(account_alias: str = "", gpu_tier: str = "") -> dict[str, Any]:
         entries = rows_to_dicts(
             cur.execute(f"SELECT * FROM ledger_entries {where} ORDER BY utc_date DESC, utc_hour DESC, id DESC", params).fetchall()
         )
+        all_accounts = rows_to_dicts(
+            cur.execute(
+                """
+                SELECT account_alias,
+                       ROUND(SUM(cu_used), 2) AS cu_used,
+                       ROUND(SUM(cost_cny), 2) AS cost_cny,
+                       ROUND(SUM(CASE WHEN commercial_equiv_cny > cost_cny THEN commercial_equiv_cny - cost_cny ELSE 0 END), 2) AS saved_cny,
+                       ROUND(SUM(duration_minutes), 1) AS minutes
+                FROM ledger_entries
+                GROUP BY account_alias
+                ORDER BY account_alias ASC
+                """
+            ).fetchall()
+        )
+        all_gpu_tiers = [
+            str(r["gpu_tier"])
+            for r in cur.execute(
+                "SELECT DISTINCT gpu_tier FROM ledger_entries WHERE gpu_tier IS NOT NULL AND gpu_tier != '' ORDER BY gpu_tier ASC"
+            ).fetchall()
+        ]
 
     total_cu = round(sum(float(e["cu_used"]) for e in entries), 2)
     total_cost_cny = round(sum(float(e["cost_cny"]) for e in entries), 2)
@@ -90,13 +110,20 @@ def get_ledger(account_alias: str = "", gpu_tier: str = "") -> dict[str, Any]:
             "cost_per_video_cny": cost_per_video,
         },
         "by_account": list(by_account.values()),
+        "all_accounts": all_accounts,
+        "all_gpu_tiers": all_gpu_tiers,
+        "filters": {"account_alias": account_alias, "gpu_tier": gpu_tier},
         "entries": entries,
     }
 
 
 @router.get("/ledger/export")
-def export_ledger(fmt: str = Query("csv", pattern="^(csv|json)$")):
-    data = get_ledger()
+def export_ledger(
+    fmt: str = Query("csv", pattern="^(csv|json)$"),
+    account_alias: str = "",
+    gpu_tier: str = "",
+):
+    data = get_ledger(account_alias=account_alias, gpu_tier=gpu_tier)
     entries = data["entries"]
     if fmt == "json":
         return JSONResponse(

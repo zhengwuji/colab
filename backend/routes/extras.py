@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .. import account_health, env_snapshot, notebook_presets
+from ..notebook_manager import ParamValueError
 
 router = APIRouter(prefix="/api", tags=["extras"])
 
@@ -22,6 +23,10 @@ class PresetSaveRequest(BaseModel):
     description: str = ""
     params: Any = None
     preset_id: str | None = None
+
+
+class PresetApplyRequest(BaseModel):
+    expected_revision: str | None = None
 
 
 class QueueItemRequest(BaseModel):
@@ -36,6 +41,7 @@ class QueueCreateRequest(BaseModel):
     items: list[QueueItemRequest] = Field(default_factory=list)
     auto_zip_outputs: bool = True
     notify_on_step: bool = True
+    plan_revision: str | None = None
 
 
 class SnapshotCreateRequest(BaseModel):
@@ -62,6 +68,10 @@ def _raise_http(exc: Exception, fallback: str = "操作失败") -> None:
         raise exc
     if isinstance(exc, (KeyError, FileNotFoundError)):
         raise HTTPException(status_code=404, detail=_error_message(exc, fallback)) from exc
+    if isinstance(exc, notebook_presets.RevisionConflictError):
+        raise HTTPException(status_code=409, detail=_error_message(exc, fallback)) from exc
+    if isinstance(exc, ParamValueError):
+        raise HTTPException(status_code=422, detail=_error_message(exc, fallback)) from exc
     if isinstance(exc, ValueError):
         raise HTTPException(status_code=400, detail=_error_message(exc, fallback)) from exc
     raise HTTPException(status_code=502, detail=f"{fallback}：{_error_message(exc, '服务处理失败')}") from exc
@@ -91,10 +101,27 @@ def create_notebook_preset(notebook_id: str, payload: PresetSaveRequest) -> dict
     return {**preset, "preset": preset}
 
 
-@router.post("/notebooks/{notebook_id}/presets/{preset_id}/apply")
-def apply_notebook_preset(notebook_id: str, preset_id: str) -> dict[str, Any]:
+@router.post("/notebooks/{notebook_id}/presets/{preset_id}/preview")
+def preview_notebook_preset(notebook_id: str, preset_id: str) -> dict[str, Any]:
     try:
-        result = notebook_presets.apply_preset_to_notebook(notebook_id, preset_id)
+        return notebook_presets.preview_preset_application(notebook_id, preset_id)
+    except Exception as exc:
+        _raise_http(exc, "预览参数预设差异失败")
+
+
+@router.post("/notebooks/{notebook_id}/presets/{preset_id}/apply")
+def apply_notebook_preset(
+    notebook_id: str,
+    preset_id: str,
+    payload: PresetApplyRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    try:
+        expected_revision = payload.expected_revision if payload else None
+        result = notebook_presets.apply_preset_to_notebook(
+            notebook_id,
+            preset_id,
+            expected_revision=expected_revision,
+        )
     except Exception as exc:
         _raise_http(exc, "应用参数预设失败")
     return {**result, "notebook": result}
@@ -123,6 +150,28 @@ def notebook_queue_runner_state() -> dict[str, Any]:
     return notebook_presets.notebook_queue_runner.get_queue_state()
 
 
+@router.post("/notebooks/queue/preflight")
+def preflight_notebook_queue_job(payload: QueueCreateRequest) -> dict[str, Any]:
+    try:
+        items = [item.model_dump() for item in payload.items]
+        return notebook_presets.notebook_queue_runner.preflight_queue(
+            payload.runtime_id,
+            items,
+            auto_zip_outputs=payload.auto_zip_outputs,
+            notify_on_step=payload.notify_on_step,
+        )
+    except Exception as exc:
+        _raise_http(exc, "队列运行前检查失败")
+
+
+@router.get("/notebooks/queue/{job_id}/report")
+def get_notebook_queue_job_report(job_id: str) -> dict[str, Any]:
+    try:
+        return notebook_presets.build_queue_job_report(job_id)
+    except Exception as exc:
+        _raise_http(exc, "生成排障报告失败")
+
+
 @router.post("/notebooks/queue")
 def create_notebook_queue_job(payload: QueueCreateRequest) -> dict[str, Any]:
     try:
@@ -132,6 +181,7 @@ def create_notebook_queue_job(payload: QueueCreateRequest) -> dict[str, Any]:
             items,
             auto_zip_outputs=payload.auto_zip_outputs,
             notify_on_step=payload.notify_on_step,
+            plan_revision=payload.plan_revision,
         )
     except Exception as exc:
         _raise_http(exc, "创建 Notebook 队列任务失败")
